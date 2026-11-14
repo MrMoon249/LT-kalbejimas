@@ -457,8 +457,24 @@ const audioDuration = (url) => new Promise((resolve) => {
   a.src = url;
 });
 
-/** Siunčia sesijos įrašą transkripcijai; rezultatą įrašo į stenogramą. */
-async function transcribeSession() {
+/** Ar įrašą galima paversti tekstu per AI (tik su nexos.ai). */
+const canTranscribe = () => Boolean(ai) && (server
+  ? server.authed && server.provider === 'nexos'
+  : ai.isNexos(providerKey(store.settings())));
+
+/** Garso įrašą paverčia tekstu; textId – užuominai (pavadinimas, autorius), kad vardai būtų užrašyti teisingai. */
+async function transcribeBlob(blob, textId, apiKey) {
+  const t = store.getText(textId);
+  const res = await ai.transcribe(blob, {
+    apiKey, sttModel: store.settings().sttModel || store.settings().sttModelUsed,
+    hint: t ? `Lietuvių kalbos pamoka. Mokinys žodžiu pristato tekstą „${t.title}“${t.author ? `, autorius ${t.author}` : ''}.` : '',
+  });
+  if (res.model && res.model !== store.settings().sttModelUsed) store.updateSettings({ sttModelUsed: res.model });
+  return res.text;
+}
+
+/** Siunčia sesijos įrašą transkripcijai; rezultatą įrašo į stenogramą. auto – paleista pačios programėlės po „Baigti“. */
+async function transcribeSession(auto = false) {
   const mine = sess;
   if (!mine?.audioBlob || mine.transcribing) return;
   const opts = aiOptions((m) => { mine.error = m; });
@@ -466,11 +482,13 @@ async function transcribeSession() {
   mine.transcribing = true; mine.error = '';
   render();
   try {
-    const res = await ai.transcribe(mine.audioBlob, { apiKey: opts.apiKey, sttModel: store.settings().sttModel });
-    if (res.model && res.model !== store.settings().sttModel) store.updateSettings({ sttModel: res.model });
-    mine.transcript = res.text;
+    mine.transcript = await transcribeBlob(mine.audioBlob, mine.textId, opts.apiKey);
+    mine.sttDone = true;
   } catch (e) {
-    mine.error = aiErrorText(e);
+    const msg = aiErrorText(e);
+    // Automatinis bandymas: gyva stenograma lieka, tik paaiškiname, kodėl tikslesnės nėra.
+    if (auto) notice(`Tikslesnio teksto iš įrašo gauti nepavyko, palikta gyva stenograma. ${msg}`);
+    else mine.error = msg;
   } finally {
     mine.transcribing = false;
     if (sess === mine) render();
@@ -559,7 +577,10 @@ function viewSpeak(id) {
     live.onText = (t) => { liveFinal.textContent = t.final; liveInterim.textContent = t.interim; liveBox.scrollTop = liveBox.scrollHeight; };
     live.onNotice = () => notices.replaceChildren(...s.notices.map((m) => alertBox(m, 'warn')));
     out.push(
-      h('button', { class: 'btn stop big block', type: 'button', onclick: () => stopSpeaking().then(render) }, 'Baigti'),
+      h('button', {
+        class: 'btn stop big block', type: 'button',
+        onclick: () => stopSpeaking().then(() => { render(); if (sess === s && s.audioBlob && canTranscribe()) transcribeSession(true); }),
+      }, 'Baigti'),
       notices, plan,
       live.recognizer && [h('h2', null, 'Stenograma (gyvai)'), liveBox]);
     cleanup = () => { stopSpeaking(); }; // išėjus iš rodinio – sustabdome, bet bandymo nepametame
@@ -611,6 +632,7 @@ function viewSpeak(id) {
       s.audioUrl && h('section', { class: 'stack' }, h('h2', null, 'Įrašas'), h('audio', { controls: true, src: s.audioUrl })),
       h('section', { class: 'stack' },
         h('label', { class: 'h2', for: 'transcript' }, 'Stenograma'),
+        s.sttDone && h('p', { class: 'muted small' }, 'Tekstas gautas iš įrašo per AI – jis tikslesnis už gyvą stenogramą.'),
         h('p', { class: 'muted small' }, 'Kalbos atpažinimas netobulas: pataisyk, kas išgirsta neteisingai, bet negražink to, ką iš tikrųjų pasakei – vertinama tavo kalba, ne rašinys.'),
         ta, sttBtn),
       status, evalBtn, againBtn);
@@ -637,6 +659,115 @@ const orderedSteps = (ev) => {
   return STEPS.map((s) => got.find((g) => g.id === s.id) || { id: s.id });
 };
 const asText = (v) => (v == null ? '' : typeof v === 'string' ? v : v.comment || v.text || JSON.stringify(v));
+
+const ANSWER_STATUS = {
+  gerai: { cls: 'st-yra', label: '✓ gerai' },
+  silpnai: { cls: 'st-silpna', label: '~ silpnai' },
+  neatsakyta: { cls: 'st-truksta', label: '✕ neatsakyta' },
+};
+
+const issueList = (issues) => h('ul', { class: 'issues' }, issues.map((it) => h('li', null,
+  it.type && h('span', { class: 'chip static small' }, asText(it.type)),
+  h('p', null, h('span', { class: 'wrong' }, asText(it.quote)), h('span', { class: 'arrow', 'aria-label': 'taisyk į' }, ' → '),
+    h('span', { class: 'right' }, asText(it.fix))))));
+
+/** Mokytojos klausimai po kalbėjimo: po vieną, atsakymas balsu arba raštu, trumpas įvertinimas. */
+function questionsSection(a, text) {
+  const questions = Array.isArray(a.evaluation?.questions) ? a.evaluation.questions.filter(Boolean) : [];
+  if (!questions.length) return null;
+  const qa = Array.isArray(a.qa) ? a.qa : [];
+  const current = qa.length; // pirmas neatsakytas
+
+  const done = qa.map((x, i) => {
+    const st = ANSWER_STATUS[x.feedback?.status] || ANSWER_STATUS.silpnai;
+    const issues = x.feedback?.language?.issues || [];
+    return h('section', { class: 'card stack tight question' },
+      h('div', { class: 'row between' }, h('h3', null, h('span', { class: 'num' }, String(i + 1)), 'Klausimas'), h('span', { class: `badge ${st.cls}` }, st.label)),
+      h('p', { class: 'q-text' }, x.question),
+      h('p', { class: 'quote' }, x.answer),
+      x.feedback?.comment && h('p', null, asText(x.feedback.comment)),
+      x.feedback?.tip && h('p', null, h('strong', null, 'Patarimas: '), asText(x.feedback.tip)),
+      issues.length > 0 && issueList(issues));
+  });
+
+  let active = null;
+  if (current < questions.length) {
+    const question = questions[current];
+    const ta = h('textarea', { id: 'q-answer', rows: 4, placeholder: 'Atsakyk balsu arba įrašyk čia…' });
+    const status = h('div', { 'aria-live': 'polite' });
+    const recBtn = h('button', { class: 'btn block', type: 'button' }, 'Atsakyti balsu');
+    const evalBtn = h('button', { class: 'btn primary block', type: 'button' }, 'Vertinti atsakymą');
+    let recorder = null, busy = false;
+    const setBusy = (v) => { busy = v; recBtn.disabled = evalBtn.disabled = ta.disabled = v; };
+
+    recBtn.addEventListener('click', async () => {
+      if (busy) return;
+      if (!recorder) { // pradedame įrašą
+        const r = new Recorder();
+        try { await r.start(); } catch {
+          status.replaceChildren(alertBox('Mikrofono naudoti nepavyko. Atsakymą įrašyk ranka.', 'warn'));
+          return;
+        }
+        recorder = r;
+        recBtn.textContent = 'Baigti atsakymą';
+        recBtn.classList.add('stop');
+        status.replaceChildren(spinner('Įrašoma… Atsakyk ir spausk „Baigti atsakymą“.'));
+        return;
+      }
+      const r = recorder; recorder = null;
+      recBtn.textContent = 'Atsakyti balsu';
+      recBtn.classList.remove('stop');
+      const blob = await r.stop().catch(() => null);
+      if (!blob) { status.replaceChildren(alertBox('Įrašo gauti nepavyko. Atsakymą įrašyk ranka.', 'warn')); return; }
+      const opts = aiOptions((m) => status.replaceChildren(alertBox(m)));
+      if (!opts) return;
+      setBusy(true);
+      status.replaceChildren(spinner('Verčiu atsakymą į tekstą…'));
+      try {
+        ta.value = await transcribeBlob(blob, a.textId, opts.apiKey);
+        status.replaceChildren(alertBox('Patikrink tekstą ir spausk „Vertinti atsakymą“.', 'ok'));
+      } catch (e) {
+        status.replaceChildren(alertBox(`${aiErrorText(e)} Atsakymą įrašyk ranka.`));
+      } finally {
+        setBusy(false);
+      }
+    });
+    cleanup = () => { recorder?.stop(); recorder = null; }; // išėjus iš rodinio – paleidžiame mikrofoną
+
+    evalBtn.addEventListener('click', async () => {
+      const answer = ta.value.trim();
+      if (!answer) { status.replaceChildren(alertBox('Pirmiausia atsakyk – balsu arba raštu.')); return; }
+      const opts = aiOptions((m) => status.replaceChildren(alertBox(m)));
+      if (!opts) return;
+      setBusy(true);
+      status.replaceChildren(spinner('Vertinu atsakymą…'));
+      try {
+        const feedback = await ai.evaluateAnswer({
+          sourceText: text ? [[text.title, text.author].filter(Boolean).join(' – '), text.text].filter(Boolean).join('\n\n') : '',
+          question, answer,
+        }, opts);
+        store.updateAttempt(a.id, { qa: [...qa, { question, answer, feedback }] });
+        render();
+      } catch (e) {
+        status.replaceChildren(alertBox(aiErrorText(e)));
+        setBusy(false);
+      }
+    });
+
+    active = h('section', { class: 'card stack question' },
+      h('h3', null, h('span', { class: 'num' }, String(current + 1)), `Klausimas ${current + 1} iš ${questions.length}`),
+      h('p', { class: 'q-text' }, question),
+      h('label', { class: 'visually-hidden', for: 'q-answer' }, 'Tavo atsakymas'), ta,
+      canTranscribe() && recBtn, status, evalBtn);
+  }
+
+  return [
+    h('h2', null, 'Mokytojos klausimai'),
+    h('p', { class: 'muted small' }, 'Kaip per įskaitą: baigus kalbėti, mokytoja užduoda klausimų. Atsakyk trumpai, 2–4 sakiniais.'),
+    done, active,
+    !active && h('p', { class: 'muted' }, 'Į visus klausimus atsakyta.'),
+  ];
+}
 
 function viewEvaluation(attemptId) {
   const a = store.getAttempt(attemptId);
@@ -679,10 +810,9 @@ function viewEvaluation(attemptId) {
       h('div', { class: 'row between' }, h('h2', null, 'Kalbos taisyklingumas'), h('span', { class: 'muted' }, issuesLabel(count))),
       issues.length === 0
         ? h('p', { class: 'muted' }, 'Kalbos klaidų nepastebėta.')
-        : h('ul', { class: 'issues' }, issues.map((it) => h('li', null,
-          it.type && h('span', { class: 'chip static small' }, asText(it.type)),
-          h('p', null, h('span', { class: 'wrong' }, asText(it.quote)), h('span', { class: 'arrow', 'aria-label': 'taisyk į' }, ' → '),
-            h('span', { class: 'right' }, asText(it.fix))))))),
+        : issueList(issues)),
+
+    questionsSection(a, text),
 
     h('details', { class: 'card source' }, h('summary', null, 'Stenograma'), h('div', { class: 'source-text' }, a.transcript)),
 
@@ -796,6 +926,10 @@ function viewSettings() {
             }
           },
         }, 'Įjungti užraktą')]);
+  const sttInput = h('input', {
+    id: 's-stt', type: 'text', value: s.sttModel || '', placeholder: 'automatiškai', autocomplete: 'off', spellcheck: false, autocapitalize: 'off',
+    oninput: () => done(store.updateSettings({ sttModel: sttInput.value.trim() })),
+  });
   const timeErr = h('div', { 'aria-live': 'polite' });
   const saveTimes = () => {
     const a = Number(min.value), b = Number(max.value);
@@ -839,6 +973,11 @@ function viewSettings() {
         h('div', { class: 'grow stack tight' }, h('label', { for: 's-max' }, 'Daugiausiai (sek.)'), max)),
       timeErr),
     saved,
+    ai && canTranscribe() && h('section', { class: 'card stack' },
+      h('h2', null, 'Kalbos atpažinimas'),
+      h('p', { class: 'muted small' }, 'Baigus kalbėti įrašas paverčiamas tekstu per AI – tiksliau nei gyva stenograma. Modelis parenkamas automatiškai; čia gali įrašyti kitą.'),
+      h('label', { for: 's-stt' }, 'Transkripcijos modelis'), sttInput,
+      s.sttModelUsed && h('p', { class: 'muted small' }, `Paskutinį kartą naudotas: ${s.sttModelUsed}`)),
     !server && lockCard,
     h('section', { class: 'card stack' },
       h('h2', null, 'Duomenys'),

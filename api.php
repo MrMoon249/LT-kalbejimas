@@ -120,7 +120,7 @@ if ($action === 'transcribe') {
         'file' => new CURLFile($f['tmp_name'], $f['type'] ?: 'application/octet-stream', $f['name'] ?: 'irasas'),
         'model' => (string)($in['model'] ?? ''),
         'language' => 'lt',
-    ]);
+    ] + (trim((string)($in['prompt'] ?? '')) !== '' ? ['prompt' => mb_substr((string)$in['prompt'], 0, 400)] : []));
 }
 if ($action === 'chat') {
     $body = $in['body'] ?? null;

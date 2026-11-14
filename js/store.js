@@ -75,6 +75,12 @@ export function addAttempt({ textId, durationSec, transcript, evaluation }) {
   return save() ? a : null;
 }
 
+export function updateAttempt(id, patch) {
+  const a = getAttempt(id);
+  if (a) Object.assign(a, patch);
+  return save();
+}
+
 export function deleteAttempt(id) {
   state.attempts = state.attempts.filter((a) => a.id !== id);
   save();

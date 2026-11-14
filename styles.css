@@ -285,3 +285,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); outline
 #tabs a { margin: 8px 2px; height: calc(var(--tabs-h) - 16px); border-radius: 999px; flex-direction: row; gap: 6px; font-size: 0.85rem; }
 #tabs svg { width: 22px; height: 22px; }
 #tabs a[aria-current="page"] { color: var(--accent-text); background: var(--accent); }
+
+/* mokytojos klausimai */
+.question .q-text { font-weight: 700; font-size: 1.05rem; }
+.question .btn.stop { color: #fff; }
