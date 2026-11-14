@@ -318,7 +318,10 @@ function viewTextForm(id) {
       e.preventDefault();
       const data = { title: title.value.trim() || 'Be pavadinimo', author: author.value.trim(), text: text.value.trim() };
       if (!data.text) { status.replaceChildren(alertBox('Įrašyk arba nuskaityk tekstą.')); text.focus(); return; }
-      if (existing) { store.updateText(existing.id, data); go(`#/t/${existing.id}`); }
+      if (existing) {
+        if (data.text !== existing.text) data.marks = []; // pasikeitus tekstui, žymėjimų vietos nebetinka
+        store.updateText(existing.id, data); go(`#/t/${existing.id}`);
+      }
       else go(`#/t/${store.addText(data).id}`);
     },
   },
@@ -340,6 +343,23 @@ function viewTextForm(id) {
 
 /* ---------- 2. Pasiruošimas ---------- */
 
+let prepMode = { id: null, plan: false }; // kuriam tekstui rodomos plano kortelės (kitaip – skaitymo režimas)
+
+/** Žymėjimai [nuo, iki): surikiuoti, sulieti persidengiantys, apkarpyti iki teksto ilgio. */
+function normMarks(marks, len) {
+  const list = (Array.isArray(marks) ? marks : [])
+    .map((m) => [Math.max(0, Math.min(len, m[0] | 0)), Math.max(0, Math.min(len, m[1] | 0))])
+    .filter(([f, t]) => t > f)
+    .sort((x, y) => x[0] - y[0]);
+  const out = [];
+  for (const m of list) {
+    const last = out[out.length - 1];
+    if (last && m[0] <= last[1]) last[1] = Math.max(last[1], m[1]);
+    else out.push(m);
+  }
+  return out;
+}
+
 function viewPrep(id) {
   const text = store.getText(id);
   if (!text) return notFound();
@@ -351,12 +371,71 @@ function viewPrep(id) {
     timer = setTimeout(() => { saved.textContent = store.setNote(id, stepId, value) ? 'Užrašai išsaugoti' : 'Nepavyko išsaugoti'; }, 300);
   };
 
+  // Skaitymo režimas: tik tekstas ir markeris. Plano kortelės – tik paspaudus mygtuką.
+  const showPlan = prepMode.id === id && prepMode.plan;
+  const marks = normMarks(text.marks, text.text.length);
+  const setMarks = (m) => { store.updateText(id, { marks: normMarks(m, text.text.length) }); render(); };
+
+  if (!showPlan) {
+    // Tekstas suskaidomas į paprastus ir pažymėtus gabalus; textContent lieka lygiai toks pat kaip text.text.
+    const reader = h('div', { class: 'reader' });
+    let pos = 0;
+    for (const [from, to] of marks) {
+      if (from > pos) reader.append(text.text.slice(pos, from));
+      reader.append(h('mark', {
+        title: 'Bakstelk, kad nuimtum žymėjimą',
+        onclick: () => setMarks(marks.filter((m) => m[0] !== from)),
+      }, text.text.slice(from, to)));
+      pos = to;
+    }
+    if (pos < text.text.length) reader.append(text.text.slice(pos));
+
+    // Pažymėtą (pažymėjimo rankenėlėmis) vietą įsimename, nes bakstelėjus mygtuką naršyklė žymėjimą gali nuimti.
+    let pending = null;
+    const markBtn = h('button', { class: 'btn primary grow', type: 'button', disabled: true }, 'Pažymėti markeriu');
+    const onSel = () => {
+      const sel = document.getSelection();
+      if (!sel || !sel.rangeCount || sel.isCollapsed) return; // paskutinį pažymėjimą paliekame mygtukui
+      const r = sel.getRangeAt(0);
+      if (!reader.contains(r.startContainer) || !reader.contains(r.endContainer)) return;
+      const pre = document.createRange();
+      pre.selectNodeContents(reader);
+      pre.setEnd(r.startContainer, r.startOffset);
+      const from = pre.toString().length;
+      const to = from + r.toString().length;
+      if (to > from) { pending = [from, to]; markBtn.disabled = false; }
+    };
+    document.addEventListener('selectionchange', onSel);
+    cleanup = () => document.removeEventListener('selectionchange', onSel);
+    markBtn.addEventListener('click', () => {
+      if (!pending) return;
+      document.getSelection()?.removeAllRanges();
+      setMarks([...marks, pending]);
+    });
+
+    return [
+      header(text.title, '#/', text.author),
+      h('p', { class: 'muted small' }, 'Skaityk ir žymėkis svarbiausias vietas: pažymėk tekstą pirštu ir spausk „Pažymėti markeriu“. Bakstelėjus pažymėtą vietą, žymėjimas nuimamas.'),
+      h('section', { class: 'card' }, reader),
+      h('div', { class: 'row between' },
+        h('a', { class: 'small', href: `#/t/${id}/redaguoti` }, 'Redaguoti tekstą'),
+        marks.length > 0 && h('button', {
+          class: 'btn small-btn danger-text', type: 'button',
+          onclick: () => { if (confirm('Nuimti visus žymėjimus?')) setMarks([]); },
+        }, 'Nuimti visus žymėjimus')),
+      h('div', { class: 'actionbar' },
+        markBtn,
+        h('button', { class: 'btn', type: 'button', onclick: () => { prepMode = { id, plan: true }; render(); window.scrollTo(0, 0); } }, 'Kalbos planas')),
+    ];
+  }
+
+  const picked = marks.map(([from, to]) => text.text.slice(from, to).trim()).filter(Boolean);
   return [
     header(text.title, '#/', text.author),
-    h('details', { class: 'card source', open: text.text.length < 600 },
-      h('summary', null, 'Tekstas'),
-      h('div', { class: 'source-text' }, text.text),
-      h('a', { class: 'small', href: `#/t/${id}/redaguoti` }, 'Redaguoti tekstą')),
+    h('button', { class: 'btn block', type: 'button', onclick: () => { prepMode = { id, plan: false }; render(); window.scrollTo(0, 0); } }, '‹ Grįžti į tekstą'),
+    picked.length > 0 && h('details', { class: 'card source', open: true },
+      h('summary', null, `Tavo pažymėtos vietos (${picked.length})`),
+      h('ul', { class: 'picked' }, picked.map((t) => h('li', null, h('mark', null, t))))),
     h('div', { class: 'row between' }, h('h2', null, 'Kalbos planas'), saved),
     STEPS.map((step, i) => {
       const ta = h('textarea', {

@@ -289,3 +289,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); outline
 /* mokytojos klausimai */
 .question .q-text { font-weight: 700; font-size: 1.05rem; }
 .question .btn.stop { color: #fff; }
+
+/* skaitymas su markeriu */
+.reader { white-space: pre-wrap; font-size: 1.08rem; line-height: 1.7; user-select: text; -webkit-user-select: text; }
+mark { background: var(--sun); color: var(--text); border-radius: 4px; padding: 1px 0; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.reader mark { cursor: pointer; }
+.picked { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
