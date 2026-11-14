@@ -295,3 +295,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); outline
 mark { background: var(--sun); color: var(--text); border-radius: 4px; padding: 1px 0; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
 .reader mark { cursor: pointer; }
 .picked { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+
+/* pasiruošimo laikmatis */
+.prepbar {
+  position: sticky; top: 8px; z-index: 5;
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 12px 10px 18px; border-radius: 999px;
+  background: var(--text); color: var(--surface); box-shadow: var(--shadow);
+}
+.prepbar .grow { display: flex; flex-direction: column; line-height: 1.2; }
+.prepbar-time { font-size: 1.5rem; font-variant-numeric: tabular-nums; }
+.prepbar .btn { box-shadow: none; align-self: center; }
+.prepbar[data-state="warn"] { background: var(--warn); }
+.prepbar[data-state="done"] { background: var(--bad); }
+.prepbar[data-state="done"] .prepbar-time { font-size: 1.15rem; }

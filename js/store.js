@@ -5,7 +5,7 @@ const defaults = () => ({
   version: VERSION,
   texts: [], // {id,title,author,text,createdAt,notes:{stepId:string}}
   attempts: [], // {id,textId,createdAt,durationSec,transcript,evaluation}
-  settings: { apiKey: '', model: '', targetMinSec: 120, targetMaxSec: 180 },
+  settings: { apiKey: '', model: '', targetMinSec: 120, targetMaxSec: 180, prepSec: 1500 },
 });
 
 let state = load();

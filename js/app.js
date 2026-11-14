@@ -360,6 +360,50 @@ function normMarks(marks, len) {
   return out;
 }
 
+/* Pasiruošimo laikmatis: vienas atgalinis skaičiavimas skaitymui ir planui (kaip per įskaitą). */
+const PREP_KEY = 'kalbejimas-pasiruosimas';
+const prepLoad = () => { try { return JSON.parse(sessionStorage.getItem(PREP_KEY)) || null; } catch { return null; } };
+const prepSave = (v) => { try { v ? sessionStorage.setItem(PREP_KEY, JSON.stringify(v)) : sessionStorage.removeItem(PREP_KEY); } catch { /* privatus langas */ } };
+let prepMem = prepLoad(); // {id, startAt}
+
+/** Grąžina { el, stop }: mygtuką „Pradėti pasiruošimą“ arba prisegtą juostą su likusiu laiku. */
+function prepBar(id) {
+  const total = Math.max(10, Number(store.settings().prepSec) || 1500);
+  if (!prepMem || prepMem.id !== id) {
+    return {
+      stop: () => {},
+      el: h('button', {
+        class: 'btn block', type: 'button',
+        onclick: () => { prepMem = { id, startAt: Date.now() }; prepSave(prepMem); render(); },
+      }, `Pradėti pasiruošimą (${fmt(total)})`),
+    };
+  }
+  const startAt = prepMem.startAt;
+  const warnAt = Math.min(300, total * 0.2);
+  const timeEl = h('strong', { class: 'prepbar-time', role: 'timer' });
+  const label = h('span', { class: 'small' }, 'Pasiruošimas');
+  const el = h('div', { class: 'prepbar' },
+    h('div', { class: 'grow' }, label, timeEl),
+    h('a', { class: 'btn small-btn primary', href: `#/t/${id}/kalbeti` }, 'Kalbėti'),
+    h('button', {
+      class: 'btn small-btn', type: 'button', 'aria-label': 'Pradėti pasiruošimo laiką iš naujo',
+      onclick: () => { if (confirm('Pradėti pasiruošimo laiką iš naujo?')) { prepMem = null; prepSave(null); render(); } },
+    }, 'Iš naujo'));
+  let wake = null, stopped = false, wasDone = (Date.now() - startAt) / 1000 >= total;
+  const tick = () => {
+    const rem = total - (Date.now() - startAt) / 1000;
+    const state = rem <= 0 ? 'done' : rem <= warnAt ? 'warn' : 'ok';
+    el.dataset.state = state;
+    timeEl.textContent = rem <= 0 ? 'Laikas baigėsi' : fmt(Math.ceil(rem));
+    label.textContent = rem <= 0 ? 'Pasiruošimas baigtas – metas kalbėti' : 'Liko pasiruošti';
+    if (state === 'done' && !wasDone) { wasDone = true; try { navigator.vibrate?.([300, 150, 300]); } catch { /* nepalaikoma */ } }
+  };
+  tick();
+  const iv = setInterval(tick, 500);
+  navigator.wakeLock?.request('screen').then((w) => { wake = w; if (stopped) w.release(); }).catch(() => {});
+  return { el, stop: () => { stopped = true; clearInterval(iv); wake?.release().catch(() => {}); } };
+}
+
 function viewPrep(id) {
   const text = store.getText(id);
   if (!text) return notFound();
@@ -370,6 +414,10 @@ function viewPrep(id) {
     clearTimeout(timer);
     timer = setTimeout(() => { saved.textContent = store.setNote(id, stepId, value) ? 'Užrašai išsaugoti' : 'Nepavyko išsaugoti'; }, 300);
   };
+
+  const bar = prepBar(id);
+  const stops = [bar.stop];
+  cleanup = () => stops.forEach((f) => f());
 
   // Skaitymo režimas: tik tekstas ir markeris. Plano kortelės – tik paspaudus mygtuką.
   const showPlan = prepMode.id === id && prepMode.plan;
@@ -406,7 +454,7 @@ function viewPrep(id) {
       if (to > from) { pending = [from, to]; markBtn.disabled = false; }
     };
     document.addEventListener('selectionchange', onSel);
-    cleanup = () => document.removeEventListener('selectionchange', onSel);
+    stops.push(() => document.removeEventListener('selectionchange', onSel));
     markBtn.addEventListener('click', () => {
       if (!pending) return;
       document.getSelection()?.removeAllRanges();
@@ -415,6 +463,7 @@ function viewPrep(id) {
 
     return [
       header(text.title, '#/', text.author),
+      bar.el,
       h('p', { class: 'muted small' }, 'Skaityk ir žymėkis svarbiausias vietas: pažymėk tekstą pirštu ir spausk „Pažymėti markeriu“. Bakstelėjus pažymėtą vietą, žymėjimas nuimamas.'),
       h('section', { class: 'card' }, reader),
       h('div', { class: 'row between' },
@@ -425,13 +474,15 @@ function viewPrep(id) {
         }, 'Nuimti visus žymėjimus')),
       h('div', { class: 'actionbar' },
         markBtn,
-        h('button', { class: 'btn', type: 'button', onclick: () => { prepMode = { id, plan: true }; render(); window.scrollTo(0, 0); } }, 'Kalbos planas')),
+        h('button', { class: 'btn', type: 'button', onclick: () => { prepMode = { id, plan: true }; render(); window.scrollTo(0, 0); } }, 'Planas'),
+        !(prepMem && prepMem.id === id) && h('a', { class: 'btn', href: `#/t/${id}/kalbeti` }, 'Kalbėti')), // einant laikmačiui „Kalbėti“ yra juostoje
     ];
   }
 
   const picked = marks.map(([from, to]) => text.text.slice(from, to).trim()).filter(Boolean);
   return [
     header(text.title, '#/', text.author),
+    bar.el,
     h('button', { class: 'btn block', type: 'button', onclick: () => { prepMode = { id, plan: false }; render(); window.scrollTo(0, 0); } }, '‹ Grįžti į tekstą'),
     picked.length > 0 && h('details', { class: 'card source', open: true },
       h('summary', null, `Tavo pažymėtos vietos (${picked.length})`),
@@ -1068,6 +1119,10 @@ function viewSettings() {
   };
   const num = (id, value) => h('input', { id, type: 'number', inputMode: 'numeric', min: 10, step: 5, value, oninput: saveTimes });
   const min = num('s-min', s.targetMinSec), max = num('s-max', s.targetMaxSec);
+  const prep = h('input', {
+    id: 's-prep', type: 'number', inputMode: 'decimal', min: 1, step: 1, value: Math.round(((Number(s.prepSec) || 1500) / 60) * 10) / 10,
+    oninput: () => { const m = Number(prep.value); if (Number.isFinite(m) && m > 0) done(store.updateSettings({ prepSec: Math.round(m * 60) })); },
+  });
 
   return [
     header('Nustatymai'),
@@ -1097,7 +1152,9 @@ function viewSettings() {
       h('div', { class: 'row' },
         h('div', { class: 'grow stack tight' }, h('label', { for: 's-min' }, 'Mažiausiai (sek.)'), min),
         h('div', { class: 'grow stack tight' }, h('label', { for: 's-max' }, 'Daugiausiai (sek.)'), max)),
-      timeErr),
+      timeErr,
+      h('label', { for: 's-prep' }, 'Pasiruošimo laikas (min.)'), prep,
+      h('p', { class: 'muted small' }, 'Tiek laiko skiriama tekstui perskaityti ir kalbos planui apgalvoti.')),
     saved,
     ai && canTranscribe() && h('section', { class: 'card stack' },
       h('h2', null, 'Kalbos atpažinimas'),
