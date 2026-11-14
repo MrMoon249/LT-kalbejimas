@@ -1,10 +1,12 @@
-import { STEPS } from './plan.js';
-import * as store from './store.js';
-import { Timer, Recorder, Recognizer, speechSupported } from './speech.js';
+// Visi moduliai kraunami su ta pačia versijos žyme (iš index.html), kad naršyklė nesumaišytų senų ir naujų failų.
+const V = new URL(import.meta.url).search;
+const [{ STEPS }, store, { Timer, Recorder, Recognizer, speechSupported }] = await Promise.all([
+  import(`./plan.js${V}`), import(`./store.js${V}`), import(`./speech.js${V}`),
+]);
 
 // AI modulis kraunamas atskirai, kad programėlė (planas, laikmatis) veiktų ir be jo.
 let ai = null;
-try { ai = await import(`./ai.js${new URL(import.meta.url).search}`); } catch (e) { console.warn('AI modulio įkelti nepavyko', e); }
+try { ai = await import(`./ai.js${V}`); } catch (e) { console.warn('AI modulio įkelti nepavyko', e); }
 // Serverio režimas: jei šalia yra api.php, raktas guli serveryje, o programėlė atrakinama serverio slaptažodžiu.
 let server = null;
 try { server = ai ? await ai.serverStatus() : null; } catch { server = null; }
@@ -73,7 +75,10 @@ const providerKey = (s, key = s.apiKey) => (s.provider === 'nexos' && key && !/^
 
 const aiErrorText = (e) => {
   if (e && e.code === 'login' && server) { server.authed = false; setTimeout(render); } // sesija baigėsi – rodome prisijungimą
-  return e && e.code && e.message ? e.message : 'Įvyko nenumatyta klaida. Bandyk dar kartą.';
+  if (e && e.code && e.message) return e.message;
+  console.error(e);
+  // Programėlės vidinė klaida – rodome priežastį, kad ją būtų galima nustatyti iš ekrano nuotraukos.
+  return `Įvyko nenumatyta klaida. Perkrauk puslapį ir bandyk dar kartą. (${String((e && e.message) || e).slice(0, 160)})`;
 };
 
 /* ---------- maršrutizatorius ---------- */
@@ -462,12 +467,35 @@ const canTranscribe = () => Boolean(ai) && (server
   ? server.authed && server.provider === 'nexos'
   : ai.isNexos(providerKey(store.settings())));
 
-/** Garso įrašą paverčia tekstu; textId – užuominai (pavadinimas, autorius), kad vardai būtų užrašyti teisingai. */
-async function transcribeBlob(blob, textId, apiKey) {
+const PLAN_PHRASES = 'Autorius teigia, kad. Tekste keliama problema. Pasak autoriaus. Autoriaus tikslas buvo atskleisti. Sutinku su autoriumi, nes. Galima daryti išvadą, kad. Ši tema aktuali.';
+
+/**
+ * „Žodynas“ kalbos atpažinimui: Whisper linksta prie užuominoje esančių žodžių ir jų rašybos.
+ * Imame teksto vardus ir būdingiausius (ilgesnius, pasikartojančius) žodžius. Svarbiausia dedama į galą –
+ * modelis atsižvelgia tik į užuominos pabaigą (~200 žodžių dalių).
+ */
+function vocabHint(t, extra = '') {
+  if (!t) return extra;
+  const words = (`${t.text || ''} ${extra}`).match(/[\p{L}][\p{L}-]*/gu) || [];
+  const names = new Set(), freq = new Map();
+  words.forEach((w, i) => {
+    const prev = i ? words[i - 1] : '';
+    if (/^\p{Lu}\p{Ll}{2,}/u.test(w) && freq.has(w.toLowerCase()) === false && i > 0 && /^\p{Lu}/u.test(prev)) names.add(prev).add(w); // vardas + pavardė
+    if (w.length >= 6) { const k = w.toLowerCase(); freq.set(k, (freq.get(k) || 0) + 1); }
+  });
+  const key = [...freq.entries()].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length).slice(0, 45).map(([w]) => w);
+  const head = `Mokinys žodžiu pristato tekstą „${t.title}“${t.author ? `, autorius ${t.author}` : ''}.`;
+  const body = [PLAN_PHRASES, key.length ? `Žodžiai: ${key.join(', ')}.` : '', names.size ? `Vardai: ${[...names].slice(0, 12).join(', ')}.` : '', extra]
+    .filter(Boolean).join(' ');
+  return `${body.slice(0, 760)} ${head}`.trim();
+}
+
+/** Garso įrašą paverčia tekstu; textId – žodyno užuominai; extra – papildomi žodžiai (pvz., klausimas). */
+async function transcribeBlob(blob, textId, apiKey, extra = '') {
   const t = store.getText(textId);
   const res = await ai.transcribe(blob, {
     apiKey, sttModel: store.settings().sttModel || store.settings().sttModelUsed,
-    hint: t ? `Lietuvių kalbos pamoka. Mokinys žodžiu pristato tekstą „${t.title}“${t.author ? `, autorius ${t.author}` : ''}.` : '',
+    hint: vocabHint(t, extra),
   });
   if (res.model && res.model !== store.settings().sttModelUsed) store.updateSettings({ sttModelUsed: res.model });
   return res.text;
@@ -724,7 +752,7 @@ function questionsSection(a, text) {
       setBusy(true);
       status.replaceChildren(spinner('Verčiu atsakymą į tekstą…'));
       try {
-        ta.value = await transcribeBlob(blob, a.textId, opts.apiKey);
+        ta.value = await transcribeBlob(blob, a.textId, opts.apiKey, question);
         status.replaceChildren(alertBox('Patikrink tekstą ir spausk „Vertinti atsakymą“.', 'ok'));
       } catch (e) {
         status.replaceChildren(alertBox(`${aiErrorText(e)} Atsakymą įrašyk ranka.`));

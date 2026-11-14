@@ -1,6 +1,7 @@
 // Claude API klientas naršyklei (be SDK, tik fetch).
 // extractText – nufotografuoto teksto perrašymas; evaluate – kalbėjimo vertinimas pagal mokytojos planą.
-import { STEPS } from './plan.js';
+// Ta pati versijos žymė kaip ir šio failo – kad plan.js nebūtų imamas iš senos talpyklos.
+const { STEPS } = await import(`./plan.js${new URL(import.meta.url).search}`);
 
 export const DEFAULT_MODEL = 'claude-sonnet-5-5';
 
@@ -646,7 +647,7 @@ export async function transcribe(file, opts) {
   form.append('model', model);
   form.append('language', 'lt');
   // Užuomina atpažinimui: teksto pavadinimas, autorius – kad vardai ir temos žodžiai būtų užrašyti teisingai.
-  const hint = str(opts && opts.hint).slice(0, 400);
+  const hint = str(opts && opts.hint).slice(-1000); // svarbiausia – gale
   if (hint) form.append('prompt', hint);
   const server = viaServer(apiKey);
   if (server) form.append('action', 'transcribe');
