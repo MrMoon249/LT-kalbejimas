@@ -700,7 +700,7 @@ const issueList = (issues) => h('ul', { class: 'issues' }, issues.map((it) => h(
     h('span', { class: 'right' }, asText(it.fix))))));
 
 /** Mokytojos klausimai po kalbėjimo: po vieną, atsakymas balsu arba raštu, trumpas įvertinimas. */
-function questionsSection(a, text) {
+function questionsSection(a, text, hideDone = false) {
   const questions = Array.isArray(a.evaluation?.questions) ? a.evaluation.questions.filter(Boolean) : [];
   if (!questions.length) return null;
   const qa = Array.isArray(a.qa) ? a.qa : [];
@@ -791,10 +791,17 @@ function questionsSection(a, text) {
 
   return [
     h('h2', null, 'Mokytojos klausimai'),
-    h('p', { class: 'muted small' }, 'Kaip per įskaitą: baigus kalbėti, mokytoja užduoda klausimų. Atsakyk trumpai, 2–4 sakiniais.'),
-    done, active,
-    !active && h('p', { class: 'muted' }, 'Į visus klausimus atsakyta.'),
+    h('p', { class: 'muted small' }, hideDone
+      ? 'Kaip per įskaitą: baigus kalbėti, mokytoja užduoda klausimų. Atsakyk trumpai, 2–4 sakiniais. Kalbėjimo ir atsakymų įvertinimą pamatysi atsakęs į visus.'
+      : 'Klausimai, kuriuos mokytoja uždavė po kalbėjimo, ir tavo atsakymų įvertinimas.'),
+    !hideDone && done, active,
   ];
+}
+
+/** Ar vertinimas dar slepiamas: kol neatsakyta į visus klausimus (arba jie nepraleisti). */
+function questionsPending(a) {
+  const n = Array.isArray(a.evaluation?.questions) ? a.evaluation.questions.filter(Boolean).length : 0;
+  return n > 0 && !a.revealed && (Array.isArray(a.qa) ? a.qa.length : 0) < n;
 }
 
 function viewEvaluation(attemptId) {
@@ -807,6 +814,18 @@ function viewEvaluation(attemptId) {
   const types = Array.isArray(ev.ownArguments?.types) ? ev.ownArguments.types : [];
   const { targetMinSec: min, targetMaxSec: max } = store.settings();
   const zone = a.durationSec < min ? 'per trumpai' : a.durationSec <= max ? 'tinkama trukmė' : 'per ilgai';
+
+  // Pirmiausia – tik klausimai; vertinimas rodomas atsakius į visus.
+  if (questionsPending(a)) {
+    return [
+      header('Klausimai', `#/istorija/${a.textId}`, `${text?.title || 'Ištrintas tekstas'} · ${fmtDate(a.createdAt)}`),
+      questionsSection(a, text, true),
+      h('button', {
+        class: 'btn block danger-text', type: 'button',
+        onclick: () => { if (confirm('Praleisti likusius klausimus ir iškart rodyti vertinimą?')) { store.updateAttempt(a.id, { revealed: true }); render(); } },
+      }, 'Praleisti klausimus ir rodyti vertinimą'),
+    ];
+  }
 
   return [
     header('Vertinimas', `#/istorija/${a.textId}`, `${text?.title || 'Ištrintas tekstas'} · ${fmtDate(a.createdAt)}`),
@@ -872,7 +891,7 @@ function viewHistory(textId) {
           h('div', { class: 'row between' },
             h('strong', null, fmtDate(a.createdAt)), h('span', { class: 'muted' }, fmt(a.durationSec))),
           !text && h('span', { class: 'muted small' }, store.getText(a.textId)?.title || 'Ištrintas tekstas'),
-          h('div', { class: 'row between' },
+          questionsPending(a) ? h('span', { class: 'muted small' }, 'Laukia atsakymų į klausimus – vertinimas dar paslėptas') : h('div', { class: 'row between' },
             h('span', { class: 'dots', role: 'img', 'aria-label': orderedSteps(ev).map((st) => `${stepTitle(st.id)}: ${STATUS[st.status]?.label || 'nežinoma'}`).join('; ') },
               orderedSteps(ev).map((st) => h('span', { class: `dot st-${STATUS[st.status] ? st.status : 'none'}`, 'aria-hidden': 'true' }, STATUS[st.status]?.mark || '?'))),
             h('span', { class: 'muted small' }, issuesLabel(count)))));
