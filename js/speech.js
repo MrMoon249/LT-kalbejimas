@@ -21,21 +21,27 @@ export class Recorder {
       throw Object.assign(new Error('unsupported'), { name: 'NotSupportedError' });
     }
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    // stop() iškviestas, kol mikrofonas dar jungėsi – iškart jį paleidžiame.
+    if (this.cancelled) { this.#release(); throw Object.assign(new Error('cancelled'), { name: 'AbortError' }); }
     this.chunks = [];
-    this.rec = new MediaRecorder(this.stream);
-    this.rec.ondataavailable = (e) => { if (e.data.size) this.chunks.push(e.data); };
-    this.rec.start(1000);
+    try {
+      this.rec = new MediaRecorder(this.stream);
+      this.rec.ondataavailable = (e) => { if (e.data.size) this.chunks.push(e.data); };
+      this.rec.start(1000);
+    } catch (e) { this.#release(); throw e; }
   }
+
+  #release() { this.stream?.getTracks().forEach((t) => t.stop()); }
+
+  #blob() { return this.chunks?.length ? new Blob(this.chunks, { type: this.rec?.mimeType || 'audio/webm' }) : null; }
 
   /** Grąžina įrašo Blob arba null, jei nebuvo įrašoma. */
   stop() {
+    this.cancelled = true;
     return new Promise((resolve) => {
-      const release = () => this.stream?.getTracks().forEach((t) => t.stop());
-      if (!this.rec || this.rec.state === 'inactive') { release(); return resolve(null); }
-      this.rec.onstop = () => {
-        release();
-        resolve(this.chunks.length ? new Blob(this.chunks, { type: this.rec.mimeType || 'audio/webm' }) : null);
-      };
+      const finish = () => { this.#release(); resolve(this.#blob()); };
+      if (!this.rec || this.rec.state === 'inactive') return finish(); // telefonas galėjo nutraukti įrašą pats – turimą dalį išsaugome
+      this.rec.onstop = finish;
       this.rec.stop();
     });
   }

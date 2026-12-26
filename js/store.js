@@ -4,7 +4,7 @@ const VERSION = 1;
 const defaults = () => ({
   version: VERSION,
   texts: [], // {id,title,author,text,createdAt,notes:{stepId:string}}
-  attempts: [], // {id,textId,createdAt,durationSec,transcript,evaluation}
+  attempts: [], // {id,textId,createdAt,durationSec,transcript,evaluation,revealed?,qa?:[{question,given,spoken,answer,feedback,round?,redoOf?}]}
   settings: { apiKey: '', model: '', targetMinSec: 120, targetMaxSec: 180, prepSec: 1500 },
 });
 
@@ -79,6 +79,34 @@ export function updateAttempt(id, patch) {
   const a = getAttempt(id);
   if (a) Object.assign(a, patch);
   return save();
+}
+
+/** Visi bandymo klausimai: išsaugoti įrašai + dar neužduoti pradiniai klausimai (pagal vietą). */
+export function qaList(a) {
+  const got = Array.isArray(a?.qa) ? a.qa : [];
+  const base = (Array.isArray(a?.evaluation?.questions) ? a.evaluation.questions : []).filter(Boolean);
+  return [...got, ...base.slice(got.length).map((question) => ({ question }))];
+}
+
+/** Pakeičia vieną atsakymą; bandymas perskaitomas rašymo metu, kad lygiagretūs darbai neperrašytų vienas kito. */
+export function updateAnswer(attemptId, index, patch) {
+  const a = getAttempt(attemptId);
+  const list = qaList(a);
+  if (!list[index]) return false;
+  list[index] = { ...list[index], ...patch };
+  a.qa = list;
+  return save();
+}
+
+/** Prideda klausimų į galą (vertinimas lieka matomas); grąžina pirmo pridėto vietą arba -1. */
+export function addQuestions(attemptId, entries) {
+  const a = getAttempt(attemptId);
+  if (!a) return -1;
+  const list = qaList(a);
+  a.qa = [...list, ...entries];
+  a.revealed = true;
+  save();
+  return list.length;
 }
 
 export function deleteAttempt(id) {

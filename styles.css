@@ -309,3 +309,9 @@ mark { background: var(--sun); color: var(--text); border-radius: 4px; padding: 
 .prepbar[data-state="warn"] { background: var(--warn); }
 .prepbar[data-state="done"] { background: var(--bad); }
 .prepbar[data-state="done"] .prepbar-time { font-size: 1.15rem; }
+
+/* klausimų srautas */
+html, body { overscroll-behavior-y: contain; } /* patraukus žemyn puslapis nepersikrauna vidury atsakymo */
+.rec-time { text-align: center; font-size: 2.6rem; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums; color: var(--bad); }
+.question { scroll-margin-top: 16px; }
+.question details .stack { margin-top: 8px; }

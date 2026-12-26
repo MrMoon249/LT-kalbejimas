@@ -90,6 +90,7 @@ const routes = [
   [/^t\/([^/]+)\/redaguoti$/, viewTextForm, 'tekstai'],
   [/^t\/([^/]+)\/kalbeti$/, viewSpeak, 'tekstai'],
   [/^a\/([^/]+)$/, viewEvaluation, 'istorija'],
+  [/^a\/([^/]+)\/klausimai$/, viewQuestions, 'istorija'],
   [/^istorija(?:\/([^/]+))?$/, viewHistory, 'istorija'],
   [/^nustatymai$/, viewSettings, 'nustatymai'],
 ];
@@ -193,6 +194,7 @@ function render() {
   document.querySelectorAll('#tabs a').forEach((a) =>
     a.dataset.tab === tab ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
   if (path !== lastPath) { window.scrollTo(0, 0); lastPath = path; }
+  if (scrollToId) { document.getElementById(scrollToId)?.scrollIntoView(); scrollToId = ''; }
 }
 
 function notFound() {
@@ -365,6 +367,9 @@ const PREP_KEY = 'kalbejimas-pasiruosimas';
 const prepLoad = () => { try { return JSON.parse(sessionStorage.getItem(PREP_KEY)) || null; } catch { return null; } };
 const prepSave = (v) => { try { v ? sessionStorage.setItem(PREP_KEY, JSON.stringify(v)) : sessionStorage.removeItem(PREP_KEY); } catch { /* privatus langas */ } };
 let prepMem = prepLoad(); // {id, startAt}
+const setPrep = (v) => { prepMem = v; prepSave(v); };
+/** Pradėjus kalbėti (ar įkėlus įrašą) šio teksto pasiruošimo laikas baigtas. */
+const clearPrep = (id) => { if (prepMem?.id === id) setPrep(null); };
 
 /** Grąžina { el, stop }: mygtuką „Pradėti pasiruošimą“ arba prisegtą juostą su likusiu laiku. */
 function prepBar(id) {
@@ -389,7 +394,8 @@ function prepBar(id) {
       class: 'btn small-btn', type: 'button', 'aria-label': 'Pradėti pasiruošimo laiką iš naujo',
       onclick: () => { if (confirm('Pradėti pasiruošimo laiką iš naujo?')) { prepMem = null; prepSave(null); render(); } },
     }, 'Iš naujo'));
-  let wake = null, stopped = false, wasDone = (Date.now() - startAt) / 1000 >= total;
+  const awake = keepAwake();
+  let wasDone = (Date.now() - startAt) / 1000 >= total;
   const tick = () => {
     const rem = total - (Date.now() - startAt) / 1000;
     const state = rem <= 0 ? 'done' : rem <= warnAt ? 'warn' : 'ok';
@@ -400,8 +406,7 @@ function prepBar(id) {
   };
   tick();
   const iv = setInterval(tick, 500);
-  navigator.wakeLock?.request('screen').then((w) => { wake = w; if (stopped) w.release(); }).catch(() => {});
-  return { el, stop: () => { stopped = true; clearInterval(iv); wake?.release().catch(() => {}); } };
+  return { el, stop: () => { clearInterval(iv); awake(); } };
 }
 
 function viewPrep(id) {
@@ -518,7 +523,8 @@ function viewPrep(id) {
 /* ---------- 3. Kalbėjimas ---------- */
 
 let sess = null; // {textId, phase:'idle'|'starting'|'running'|'done', durationSec, transcript, audioUrl, showPlan, notices, error}
-let live = null; // {timer, recorder, recognizer, wake, onTick, onText}
+let live = null; // {timer, recorder, recognizer, awake, onTick, onText}
+let micStarting = null; // Recorder, kol laukiama mikrofono
 
 function newSession(textId) {
   if (sess?.audioUrl) URL.revokeObjectURL(sess.audioUrl);
@@ -544,17 +550,20 @@ async function startSpeaking() {
   mine.notices = [];
   mine.error = '';
   render();
+  clearPrep(mine.textId);
   const l = { recorder: new Recorder() };
+  micStarting = l.recorder;
   let micBlocked = false;
   try {
     await l.recorder.start();
   } catch (e) {
+    if (l.recorder.cancelled) return; // išeita, kol jungėsi mikrofonas
     micBlocked = e?.name === 'NotAllowedError' || e?.name === 'SecurityError';
     notice(micBlocked
       ? 'Mikrofonas neleistas, todėl nebus nei įrašo, nei stenogramos. Leisk mikrofoną naršyklės nustatymuose arba po kalbėjimo įrašyk stenogramą ranka. Laikmatis veikia.'
       : 'Mikrofono naudoti nepavyko, todėl įrašo nebus. Laikmatis veikia, o stenogramą galėsi įrašyti ranka.');
   }
-  if (sess !== mine || mine.phase !== 'starting') { l.recorder.stop(); return; } // per tą laiką išeita iš rodinio
+  if (l.recorder.cancelled || sess !== mine || mine.phase !== 'starting') { l.recorder.stop(); return; } // per tą laiką išeita iš rodinio
   if (!speechSupported) {
     notice('Ši naršyklė nepalaiko kalbos atpažinimo (rekomenduojama „Chrome“). Po kalbėjimo stenogramą įrašyk ranka.');
   } else if (!micBlocked) {
@@ -566,7 +575,7 @@ async function startSpeaking() {
   }
   l.timer = new Timer((s) => { mine.durationSec = s; l.onTick?.(s); });
   l.timer.start();
-  navigator.wakeLock?.request('screen').then((w) => { l.wake = w; if (live !== l) w.release(); }).catch(() => {});
+  l.awake = keepAwake();
   live = l;
   mine.phase = 'running';
   render();
@@ -578,7 +587,7 @@ async function stopSpeaking() {
   live = null;
   mine.durationSec = l.timer.stop();
   if (l.recognizer) mine.transcript = l.recognizer.stop();
-  l.wake?.release().catch(() => {});
+  l.awake();
   mine.phase = 'done';
   const blob = await l.recorder.stop().catch(() => null);
   if (blob && sess === mine) { mine.audioBlob = blob; mine.audioUrl = URL.createObjectURL(blob); }
@@ -597,12 +606,13 @@ const canTranscribe = () => Boolean(ai) && (server
   ? server.authed && server.provider === 'nexos'
   : ai.isNexos(providerKey(store.settings())));
 
+const HINT_MAX = 500;
 const PLAN_PHRASES = 'Autorius teigia, kad. Tekste keliama problema. Pasak autoriaus. Autoriaus tikslas buvo atskleisti. Sutinku su autoriumi, nes. Galima daryti išvadą, kad. Ši tema aktuali.';
 
 /**
  * „Žodynas“ kalbos atpažinimui: Whisper linksta prie užuominoje esančių žodžių ir jų rašybos.
- * Imame teksto vardus ir būdingiausius (ilgesnius, pasikartojančius) žodžius. Svarbiausia dedama į galą –
- * modelis atsižvelgia tik į užuominos pabaigą (~200 žodžių dalių).
+ * Whisper atsižvelgia tik į užuominos pabaigą, todėl svarbiausia (vardai, autorius, klausimas) dedama į galą,
+ * o netelpantis tekstas nukerpamas nuo pradžios (pirmiausia – frazės ir rečiausi žodžiai).
  */
 function vocabHint(t, extra = '') {
   if (!t) return extra;
@@ -613,19 +623,19 @@ function vocabHint(t, extra = '') {
     if (/^\p{Lu}\p{Ll}{2,}/u.test(w) && freq.has(w.toLowerCase()) === false && i > 0 && /^\p{Lu}/u.test(prev)) names.add(prev).add(w); // vardas + pavardė
     if (w.length >= 6) { const k = w.toLowerCase(); freq.set(k, (freq.get(k) || 0) + 1); }
   });
-  const key = [...freq.entries()].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length).slice(0, 45).map(([w]) => w);
-  const head = `Mokinys žodžiu pristato tekstą „${t.title}“${t.author ? `, autorius ${t.author}` : ''}.`;
-  const body = [PLAN_PHRASES, key.length ? `Žodžiai: ${key.join(', ')}.` : '', names.size ? `Vardai: ${[...names].slice(0, 12).join(', ')}.` : '', extra]
-    .filter(Boolean).join(' ');
-  return `${body.slice(0, 760)} ${head}`.trim();
+  const key = [...freq.entries()].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length).slice(0, 45).map(([w]) => w).reverse();
+  const author = (t.author || '').replace(/\s*\(išgalvotas autorius, AI tekstas\)/, '');
+  const full = [PLAN_PHRASES, key.length ? `Žodžiai: ${key.join(', ')}.` : '', names.size ? `Vardai: ${[...names].slice(0, 12).join(', ')}.` : '',
+    `Mokinys žodžiu pristato tekstą „${t.title}“${author ? `, autorius ${author}` : ''}.`, extra].filter(Boolean).join(' ');
+  return full.length <= HINT_MAX ? full : full.slice(-HINT_MAX).replace(/^\S*\s+/, '');
 }
 
 /** Garso įrašą paverčia tekstu; textId – žodyno užuominai; extra – papildomi žodžiai (pvz., klausimas). */
-async function transcribeBlob(blob, textId, apiKey, extra = '') {
+async function transcribeBlob(blob, textId, apiKey, extra = '', timeoutMs = 0) {
   const t = store.getText(textId);
   const res = await ai.transcribe(blob, {
     apiKey, sttModel: store.settings().sttModel || store.settings().sttModelUsed,
-    hint: vocabHint(t, extra),
+    hint: vocabHint(t, extra), timeoutMs,
   });
   if (res.model && res.model !== store.settings().sttModelUsed) store.updateSettings({ sttModelUsed: res.model });
   return res.text;
@@ -656,6 +666,7 @@ async function transcribeSession(auto = false) {
 /** Įkeltas diktofono failas: rodome grotuvą, trukmę imame iš failo, stenogramą – iš transkripcijos. */
 async function useAudioFile(file) {
   const mine = sess;
+  clearPrep(mine.textId);
   if (file.size > 25 * 1024 * 1024) { mine.error = 'Failas per didelis (daugiausia 25 MB).'; render(); return; }
   if (mine.audioUrl) URL.revokeObjectURL(mine.audioUrl);
   mine.audioBlob = file;
@@ -727,6 +738,7 @@ function viewSpeak(id) {
           h('p', { class: 'muted small center' }, 'Jau įrašei kalbą diktofonu? Įkelk failą – jis bus paverstas tekstu ir įvertintas.'));
       })(),
       plan);
+    if (s.phase === 'starting') cleanup = () => { if (s.phase === 'starting') { micStarting?.stop(); s.phase = 'idle'; } };
   } else if (s.phase === 'running') {
     const liveFinal = h('span', null, s.transcript);
     const liveInterim = h('span', { class: 'muted' });
@@ -749,7 +761,7 @@ function viewSpeak(id) {
     });
     const status = h('div', { 'aria-live': 'polite' },
       s.transcribing && spinner('Verčiu įrašą į tekstą… Tai gali užtrukti iki minutės.'), s.error && alertBox(s.error));
-    const sttBtn = s.audioBlob && !s.transcribing && h('button', { class: 'btn block', type: 'button', onclick: transcribeSession },
+    const sttBtn = s.audioBlob && !s.transcribing && h('button', { class: 'btn block', type: 'button', onclick: () => transcribeSession() },
       s.transcript.trim() ? 'Perrašyti stenogramą iš įrašo (AI)' : 'Paversti įrašą tekstu (AI)');
     const evalBtn = h('button', { class: 'btn primary big block', type: 'button' }, 'Vertinti');
     const againBtn = h('button', {
@@ -770,7 +782,7 @@ function viewSpeak(id) {
       try {
         const durationSec = Math.round(s.durationSec);
         const evaluation = await ai.evaluate({
-          sourceText: [[text.title, text.author].filter(Boolean).join(' – '), text.text].filter(Boolean).join('\n\n'),
+          sourceText: sourceOf(text), asked: askedQuestions(id),
           transcript: s.transcript.trim(), durationSec, targetMinSec: min, targetMaxSec: max, notes: text.notes || {},
         }, opts);
         const a = store.addAttempt({ textId: id, durationSec, transcript: s.transcript.trim(), evaluation });
@@ -829,114 +841,385 @@ const issueList = (issues) => h('ul', { class: 'issues' }, issues.map((it) => h(
   h('p', null, h('span', { class: 'wrong' }, asText(it.quote)), h('span', { class: 'arrow', 'aria-label': 'taisyk į' }, ' → '),
     h('span', { class: 'right' }, asText(it.fix))))));
 
-/** Mokytojos klausimai po kalbėjimo: po vieną, atsakymas balsu arba raštu, trumpas įvertinimas. */
-function questionsSection(a, text, hideDone = false) {
-  const questions = Array.isArray(a.evaluation?.questions) ? a.evaluation.questions.filter(Boolean) : [];
-  if (!questions.length) return null;
-  const qa = Array.isArray(a.qa) ? a.qa : [];
-  const current = qa.length; // pirmas neatsakytas
+/* Klausimų srautas: klausimai vienas po kito → atsakymų peržiūra → vertinimas viskam kartu. */
 
-  const done = qa.map((x, i) => {
-    const st = ANSWER_STATUS[x.feedback?.status] || ANSWER_STATUS.silpnai;
-    const issues = x.feedback?.language?.issues || [];
-    return h('section', { class: 'card stack tight question' },
-      h('div', { class: 'row between' }, h('h3', null, h('span', { class: 'num' }, String(i + 1)), 'Klausimas'), h('span', { class: `badge ${st.cls}` }, st.label)),
-      h('p', { class: 'q-text' }, x.question),
-      h('p', { class: 'quote' }, x.answer),
-      x.feedback?.comment && h('p', null, asText(x.feedback.comment)),
-      x.feedback?.tip && h('p', null, h('strong', null, 'Patarimas: '), asText(x.feedback.tip)),
-      issues.length > 0 && issueList(issues));
-  });
+const { qaList } = store;
+const qGiven = (e) => Boolean(e.feedback) || e.given === true;
+/** Ar vertinimas jau matomas: atsakyta ir įvertinta viskas arba klausimai praleisti. */
+const isRevealed = (a) => a.revealed === true || qaList(a).every((e) => e.feedback);
+const sourceOf = (t) => (t ? [[t.title, t.author].filter(Boolean).join(' – '), t.text].filter(Boolean).join('\n\n') : '');
 
-  let active = null;
-  if (current < questions.length) {
-    const question = questions[current];
-    const ta = h('textarea', { id: 'q-answer', rows: 4, placeholder: 'Atsakyk balsu arba įrašyk čia…' });
-    const status = h('div', { 'aria-live': 'polite' });
-    const recBtn = h('button', { class: 'btn block', type: 'button' }, 'Atsakyti balsu');
-    const evalBtn = h('button', { class: 'btn primary block', type: 'button' }, 'Vertinti atsakymą');
-    let recorder = null, busy = false;
-    const setBusy = (v) => { busy = v; recBtn.disabled = evalBtn.disabled = ta.disabled = v; };
+const ANSWER_TIMEOUT = 120000;
+const jobs = new Map(); // „bandymas:vieta“ → {blob, busy, error}; įrašai tik atmintyje
+const grading = new Map(); // bandymas → {busy, error}
+const moreJobs = new Map(); // bandymas → {busy, error}
+let flow = null; // {id, redo: pradinio klausimo vieta arba null, review, draft}
+let onJob = null; // atidaryto rodinio atnaujinimas, kai fone kas nors baigiasi
+let mounted = ''; // kuris klausimų rodinys atidarytas: „q:<id>“ arba „e:<id>“
+let scrollToId = '';
 
-    recBtn.addEventListener('click', async () => {
-      if (busy) return;
-      if (!recorder) { // pradedame įrašą
-        const r = new Recorder();
-        try { await r.start(); } catch {
-          status.replaceChildren(alertBox('Mikrofono naudoti nepavyko. Atsakymą įrašyk ranka.', 'warn'));
-          return;
-        }
-        recorder = r;
-        recBtn.textContent = 'Baigti atsakymą';
-        recBtn.classList.add('stop');
-        status.replaceChildren(spinner('Įrašoma… Atsakyk ir spausk „Baigti atsakymą“.'));
+const jobKey = (id, i) => `${id}:${i}`;
+const getFlow = (id) => (flow?.id === id ? flow : (flow = { id, redo: null, review: false, draft: '' }));
+const replaceHash = (hash) => { if (location.hash === hash) render(); else location.replace(hash); };
+
+/** Neleidžia ekranui užgesti; grąžina funkciją, kuri tai atšaukia. Grįžus į skirtuką užraktas atnaujinamas. */
+function keepAwake() {
+  let lock = null, off = false;
+  const req = () => {
+    if (off || document.visibilityState !== 'visible') return;
+    navigator.wakeLock?.request('screen').then((w) => { if (off) w.release().catch(() => {}); else lock = w; }).catch(() => {});
+  };
+  req();
+  document.addEventListener('visibilitychange', req);
+  return () => { off = true; document.removeEventListener('visibilitychange', req); lock?.release().catch(() => {}); };
+}
+
+/** Atsakymo įrašą fone paverčia tekstu. Ranka įvesto ar įvertinto atsakymo neperrašo. */
+async function runAnswerJob(id, i) {
+  const key = jobKey(id, i), job = jobs.get(key);
+  if (!job || job.busy) return;
+  job.busy = true; job.error = '';
+  onJob?.();
+  try {
+    const a = store.getAttempt(id);
+    const opts = a && aiOptions((m) => { job.error = m; });
+    if (!opts) throw { code: 'config', message: job.error || 'Trūksta AI nustatymų.' };
+    const text = await transcribeBlob(job.blob, a.textId, opts.apiKey, qaList(a)[i]?.question || '', ANSWER_TIMEOUT);
+    if (jobs.get(key) !== job) return; // mokinys nusprendė rašyti ranka
+    const e = qaList(store.getAttempt(id))[i];
+    if (e && !e.feedback && !(e.answer || '').trim()) store.updateAnswer(id, i, { answer: text });
+    jobs.delete(key);
+  } catch (e) {
+    job.error = aiErrorText(e);
+  } finally {
+    job.busy = false;
+    onJob?.();
+  }
+}
+
+/** Įvertina visus pateiktus, bet dar neįvertintus atsakymus; kiekvienas rezultatas išsaugomas iškart. */
+async function gradeAnswers(id) {
+  if (grading.get(id)?.busy) return;
+  let msg = '';
+  const opts = aiOptions((m) => { msg = m; });
+  if (!opts) { if (msg) { grading.set(id, { error: msg }); onJob?.(); } return; }
+  const a = store.getAttempt(id);
+  const todo = qaList(a).map((e, i) => [e, i]).filter(([e]) => qGiven(e) && !e.feedback);
+  grading.set(id, { busy: true });
+  onJob?.();
+  let error = '';
+  await Promise.all(todo.map(async ([e, i]) => {
+    try {
+      const feedback = await ai.evaluateAnswer({
+        sourceText: sourceOf(store.getText(a.textId)), transcript: a.transcript, question: e.question, answer: e.answer || '',
+      }, opts);
+      store.updateAnswer(id, i, { feedback });
+    } catch (err) { error = aiErrorText(err); }
+    onJob?.();
+  }));
+  if (!store.getAttempt(id)) { grading.delete(id); return; }
+  if (error) grading.set(id, { error }); else grading.delete(id);
+  if (mounted === `e:${id}`) { render(); return; } // vertinimas jau atidarytas – parodome naujus rezultatus
+  if (error) { onJob?.(); return; }
+  const [first, at] = todo[0] || [];
+  reveal(id, a.revealed === true && first ? `q-${first.redoOf ?? at}` : '');
+}
+
+/** Parodo vertinimą; ekraną keičia tik tada, jei šio bandymo klausimai tebėra atidaryti. */
+function reveal(id, anchor = '') {
+  store.updateAttempt(id, { revealed: true });
+  if (flow?.id === id) flow = null;
+  if (mounted !== `q:${id}`) return;
+  scrollToId = anchor;
+  if (!anchor) window.scrollTo(0, 0);
+  replaceHash(`#/a/${id}`);
+}
+
+/** „Dar 3 klausimai“: pirmasis patikslina naujausią silpną atsakymą. */
+async function askMore(id) {
+  if (moreJobs.get(id)?.busy) return;
+  let msg = '';
+  const opts = aiOptions((m) => { msg = m; });
+  if (!opts) { if (msg) { moreJobs.set(id, { error: msg }); onJob?.(); } return; }
+  const a = store.getAttempt(id), text = store.getText(a.textId);
+  moreJobs.set(id, { busy: true });
+  onJob?.();
+  try {
+    const list = qaList(a);
+    const weak = list.map((e, i) => (e.redoOf == null ? list.filter((x, j) => (j === i || x.redoOf === i) && x.feedback).pop() : null))
+      .filter((e) => e && e.feedback.status !== 'gerai').pop();
+    const questions = await ai.generateQuestions({
+      sourceText: sourceOf(text), transcript: a.transcript, asked: askedQuestions(a.textId),
+      weak: weak && { question: weak.question, answer: weak.answer, comment: weak.feedback.comment },
+    }, opts);
+    moreJobs.delete(id);
+    const now = store.getAttempt(id);
+    if (!now) return;
+    const round = Math.max(1, ...qaList(now).map((e) => e.round || 1)) + 1;
+    store.addQuestions(id, questions.map((question) => ({ question, round })));
+    if (mounted === `e:${id}`) { flow = null; go(`#/a/${id}/klausimai`); }
+  } catch (e) {
+    moreJobs.set(id, { error: aiErrorText(e) });
+    onJob?.();
+  }
+}
+
+/** Šiam tekstui jau užduoti klausimai, naujausi pirmi. */
+const askedQuestions = (textId) => [...new Set(store.attempts(textId).flatMap((a) => qaList(a).map((e) => e.question).reverse()))];
+
+function viewQuestions(id) {
+  const a = store.getAttempt(id);
+  if (!a) return notFound();
+  const f = getFlow(id), list = qaList(a);
+  const next = f.redo != null ? f.redo : f.review ? -1 : list.findIndex((e) => !qGiven(e));
+  if (next !== -1 && list[next]) return viewAsk(a, list, next, f);
+  if (list.some((e) => qGiven(e) && !e.feedback)) return viewReview(a, list);
+  return viewEvaluationPage(a);
+}
+
+const questionsHead = (a, title) => header(title, a.revealed ? `#/a/${a.id}` : `#/istorija/${a.textId}`,
+  `${store.getText(a.textId)?.title || 'Ištrintas tekstas'} · ${fmtDate(a.createdAt)}`);
+
+function viewAsk(a, list, i, f) {
+  const { question, round = 1 } = list[i];
+  const batch = list.map((e, j) => ({ ...e, j })).filter((e) => e.redoOf == null && (e.round || 1) === round);
+  const pos = batch.findIndex((e) => e.j === i) + 1;
+  const voice = canTranscribe();
+  const openedAt = Date.now();
+  let recorder = null, recAt = 0, iv = null, gone = false;
+  const tooSoon = () => Date.now() - Math.max(openedAt, recAt) < 700; // dvigubas bakstelėjimas
+  const awake = keepAwake();
+  mounted = `q:${a.id}`;
+  cleanup = () => { gone = true; recorder?.stop(); clearInterval(iv); awake(); mounted = ''; };
+
+  const status = h('div', { 'aria-live': 'polite' });
+  const timeEl = h('p', { class: 'rec-time', role: 'timer', hidden: true }, '0:00');
+  const ta = h('textarea', { id: 'q-answer', rows: 4, value: f.draft, placeholder: 'Įrašyk atsakymą…', oninput: () => { f.draft = ta.value; } });
+
+  /** Išsaugo atsakymą ir iškart rodo kitą klausimą. */
+  const finish = (answer, spoken, blob) => {
+    let at = i;
+    const entry = { question, given: true, spoken, answer };
+    if (f.redo != null) {
+      at = store.addQuestions(a.id, [{ ...entry, redoOf: i }]);
+      f.redo = null; f.review = true;
+    } else store.updateAnswer(a.id, i, entry);
+    f.draft = '';
+    if (blob) { jobs.set(jobKey(a.id, at), { blob, busy: false, error: '' }); runAnswerJob(a.id, at); }
+    if (!gone) { render(); window.scrollTo(0, 0); }
+  };
+
+  const recBtn = h('button', { class: 'btn primary big block', type: 'button' }, 'Atsakyti balsu');
+  const others = [];
+  const setRec = (state) => { // idle | starting | on
+    recBtn.disabled = state === 'starting';
+    recBtn.textContent = { idle: 'Atsakyti balsu', starting: 'Jungiamas mikrofonas…', on: 'Baigti atsakymą' }[state];
+    recBtn.classList.toggle('stop', state === 'on');
+    recBtn.classList.toggle('primary', state !== 'on');
+    timeEl.hidden = state !== 'on';
+    [...others, ta].forEach((b) => { b.disabled = state !== 'idle'; });
+  };
+  recBtn.addEventListener('click', async () => {
+    if (tooSoon()) return;
+    if (!recorder) {
+      const r = recorder = new Recorder();
+      status.replaceChildren();
+      setRec('starting');
+      try { await r.start(); } catch {
+        if (gone) return;
+        recorder = null; setRec('idle');
+        typing.open = true;
+        status.replaceChildren(alertBox('Mikrofono naudoti nepavyko. Atsakymą įrašyk ranka.', 'warn'));
         return;
       }
-      const r = recorder; recorder = null;
-      recBtn.textContent = 'Atsakyti balsu';
-      recBtn.classList.remove('stop');
-      const blob = await r.stop().catch(() => null);
-      if (!blob) { status.replaceChildren(alertBox('Įrašo gauti nepavyko. Atsakymą įrašyk ranka.', 'warn')); return; }
-      const opts = aiOptions((m) => status.replaceChildren(alertBox(m)));
-      if (!opts) return;
-      setBusy(true);
-      status.replaceChildren(spinner('Verčiu atsakymą į tekstą…'));
-      try {
-        ta.value = await transcribeBlob(blob, a.textId, opts.apiKey, question);
-        status.replaceChildren(alertBox('Patikrink tekstą ir spausk „Vertinti atsakymą“.', 'ok'));
-      } catch (e) {
-        status.replaceChildren(alertBox(`${aiErrorText(e)} Atsakymą įrašyk ranka.`));
-      } finally {
-        setBusy(false);
-      }
-    });
-    cleanup = () => { recorder?.stop(); recorder = null; }; // išėjus iš rodinio – paleidžiame mikrofoną
+      recAt = Date.now();
+      timeEl.textContent = '0:00';
+      iv = setInterval(() => { timeEl.textContent = fmt(Math.floor((Date.now() - recAt) / 1000)); }, 250);
+      setRec('on');
+      return;
+    }
+    const r = recorder, sec = (Date.now() - recAt) / 1000;
+    recorder = null; clearInterval(iv); recBtn.disabled = true;
+    const blob = await r.stop().catch(() => null);
+    if (blob && sec >= 2) { finish('', true, blob); return; }
+    if (gone) return;
+    setRec('idle');
+    status.replaceChildren(alertBox(blob ? 'Įrašas per trumpas. Atsakyk dar kartą.' : 'Įrašo gauti nepavyko. Bandyk dar kartą arba įrašyk ranka.', 'warn'));
+  });
 
-    evalBtn.addEventListener('click', async () => {
-      const answer = ta.value.trim();
-      if (!answer) { status.replaceChildren(alertBox('Pirmiausia atsakyk – balsu arba raštu.')); return; }
-      const opts = aiOptions((m) => status.replaceChildren(alertBox(m)));
-      if (!opts) return;
-      setBusy(true);
-      status.replaceChildren(spinner('Vertinu atsakymą…'));
-      try {
-        const feedback = await ai.evaluateAnswer({
-          sourceText: text ? [[text.title, text.author].filter(Boolean).join(' – '), text.text].filter(Boolean).join('\n\n') : '',
-          question, answer,
-        }, opts);
-        store.updateAttempt(a.id, { qa: [...qa, { question, answer, feedback }] });
-        render();
-      } catch (e) {
-        status.replaceChildren(alertBox(aiErrorText(e)));
-        setBusy(false);
-      }
-    });
+  const nextBtn = h('button', {
+    class: `btn block${voice ? '' : ' primary'}`, type: 'button',
+    onclick: () => {
+      if (tooSoon()) return;
+      if (!ta.value.trim()) { status.replaceChildren(alertBox('Pirmiausia įrašyk atsakymą.')); return; }
+      finish(ta.value.trim(), false);
+    },
+  }, 'Toliau');
+  const typing = voice ? h('details', { class: 'source', open: Boolean(f.draft) }, h('summary', null, 'Atsakyti raštu'), h('div', { class: 'stack' }, ta, nextBtn))
+    : h('div', { class: 'stack' }, ta, nextBtn);
+  const dunno = h('button', { class: 'btn block', type: 'button', onclick: () => { if (!tooSoon()) finish('', false); } }, 'Nežinau – kitas klausimas');
 
-    active = h('section', { class: 'card stack question' },
-      h('h3', null, h('span', { class: 'num' }, String(current + 1)), `Klausimas ${current + 1} iš ${questions.length}`),
-      h('p', { class: 'q-text' }, question),
-      h('label', { class: 'visually-hidden', for: 'q-answer' }, 'Tavo atsakymas'), ta,
-      canTranscribe() && recBtn, status, evalBtn);
-  }
+  const started = list.some((e) => qGiven(e) && !e.feedback);
+  const exit = h('button', {
+    class: 'btn block danger-text', type: 'button',
+    onclick: () => {
+      if (tooSoon()) return;
+      if (started) { f.redo = null; f.review = true; render(); window.scrollTo(0, 0); }
+      else if (a.revealed || confirm('Praleisti klausimus ir iškart rodyti vertinimą?')) reveal(a.id);
+    },
+  }, started ? 'Užteks – vertinti, ką atsakiau' : a.revealed ? 'Grįžti į vertinimą' : 'Praleisti klausimus');
+  others.push(nextBtn, dunno, exit);
 
   return [
-    h('h2', null, 'Mokytojos klausimai'),
-    h('p', { class: 'muted small' }, hideDone
-      ? 'Kaip per įskaitą: baigus kalbėti, mokytoja užduoda klausimų. Atsakyk trumpai, 2–4 sakiniais. Kalbėjimo ir atsakymų įvertinimą pamatysi atsakęs į visus.'
-      : 'Klausimai, kuriuos mokytoja uždavė po kalbėjimo, ir tavo atsakymų įvertinimas.'),
-    !hideDone && done, active,
+    questionsHead(a, 'Klausimai'),
+    h('p', { class: 'muted small' }, a.revealed
+      ? 'Atsakyk trumpai, 2–4 sakiniais.'
+      : 'Kaip per įskaitą: mokytoja klausia, tu atsakai 2–4 sakiniais. Įvertinimą pamatysi atsakęs į visus.'),
+    h('section', { class: 'card stack question' },
+      h('h3', null, f.redo != null ? 'Atsakyk dar kartą' : [h('span', { class: 'num' }, String(pos)), `Klausimas ${pos} iš ${batch.length}`]),
+      h('p', { class: 'q-text' }, question),
+      voice && [timeEl, recBtn], status,
+      h('label', { class: 'visually-hidden', for: 'q-answer' }, 'Tavo atsakymas'), typing,
+      f.redo == null && dunno),
+    exit,
   ];
 }
 
-/** Ar vertinimas dar slepiamas: kol neatsakyta į visus klausimus (arba jie nepraleisti). */
-function questionsPending(a) {
-  const n = Array.isArray(a.evaluation?.questions) ? a.evaluation.questions.filter(Boolean).length : 0;
-  return n > 0 && !a.revealed && (Array.isArray(a.qa) ? a.qa.length : 0) < n;
+function viewReview(a, list) {
+  const id = a.id;
+  const shown = list.map((e, i) => i).filter((i) => qGiven(list[i]) && !list[i].feedback);
+  const awake = keepAwake();
+  mounted = `q:${id}`;
+  const status = h('div', { 'aria-live': 'polite' });
+  const gradeBtn = h('button', {
+    class: 'btn primary big block', type: 'button',
+    onclick: () => {
+      const now = qaList(store.getAttempt(id));
+      const lost = shown.filter((i) => !now[i].feedback && now[i].spoken && !(now[i].answer || '').trim()).length;
+      if (lost && !confirm('Vienas ar keli atsakymai be teksto – jie bus įvertinti kaip neatsakyti. Tęsti?')) return;
+      gradeAnswers(id);
+    },
+  }, 'Vertinti atsakymus');
+
+  // Perpiešiama tik ta kortelė, kurios būsena pasikeitė – kitur rašomas tekstas nedingsta.
+  const cards = shown.map((i, n) => {
+    const box = h('section', { class: 'card stack question' });
+    let last = '';
+    const paint = () => {
+      const e = qaList(store.getAttempt(id))[i];
+      if (!e) return;
+      const job = jobs.get(jobKey(id, i)), busyGrade = Boolean(grading.get(id)?.busy);
+      const key = e.feedback ? 'graded' : job?.busy ? 'busy' : `edit|${job?.error || ''}|${busyGrade}`;
+      if (key === last) return;
+      last = key;
+      const body = [];
+      if (e.feedback) body.push(h('p', { class: 'quote' }, e.answer || '(neatsakyta)'), h('p', { class: 'muted small' }, 'Įvertinta'));
+      else if (job?.busy) {
+        body.push(spinner('Verčiu atsakymą į tekstą…'),
+          h('button', { class: 'btn block', type: 'button', onclick: () => { jobs.delete(jobKey(id, i)); refresh(); } }, 'Įrašyti ranka'));
+      } else {
+        const lostNote = !job?.error && e.spoken && !e.answer && h('p', { class: 'muted small' }, 'Įrašo teksto nėra – įrašyk ranka, ką atsakei.');
+        const ta = h('textarea', {
+          id: `ans-${i}`, rows: 4, value: e.answer || '', disabled: busyGrade, 'aria-label': 'Tavo atsakymas',
+          placeholder: e.spoken ? 'Įrašyk, ką atsakei…' : 'Neatsakyta – gali įrašyti dabar',
+          oninput: () => { if (lostNote) lostNote.hidden = true; if (!store.updateAnswer(id, i, { answer: ta.value })) status.replaceChildren(alertBox('Nepavyko išsaugoti – naršyklės atmintis pilna.')); },
+        });
+        body.push(ta);
+        if (job?.error) {
+          body.push(alertBox(job.error, 'warn'),
+            h('button', { class: 'btn block', type: 'button', disabled: busyGrade, onclick: () => runAnswerJob(id, i) }, 'Bandyti dar kartą'));
+        } else if (lostNote) body.push(lostNote);
+      }
+      box.replaceChildren(h('h3', null, h('span', { class: 'num' }, String(n + 1)), 'Klausimas'), h('p', { class: 'q-text' }, e.question), ...body);
+    };
+    return { box, paint };
+  });
+
+  const refresh = () => {
+    cards.forEach((c) => c.paint());
+    const g = grading.get(id), waiting = shown.some((i) => jobs.get(jobKey(id, i))?.busy);
+    gradeBtn.disabled = Boolean(g?.busy) || waiting;
+    status.replaceChildren(...[
+      waiting && h('p', { class: 'muted small' }, 'Palauk, kol visi atsakymai virs tekstu.'),
+      g?.busy && spinner('Vertinu atsakymus…'),
+      g?.error && alertBox(`${g.error} Atsakymai išsaugoti – gali bandyti dar kartą.`)].filter(Boolean));
+  };
+  onJob = refresh;
+  cleanup = () => { onJob = null; mounted = ''; awake(); };
+  refresh();
+
+  return [
+    questionsHead(a, 'Tavo atsakymai'),
+    h('p', { class: 'muted small' }, 'Pataisyk tik tai, kas išgirsta neteisingai. Savo klaidų netaisyk – vertinama tai, ką pasakei.'),
+    cards.map((c) => c.box),
+    status, gradeBtn,
+    h('button', {
+      class: 'btn block danger-text', type: 'button',
+      onclick: () => { if (a.revealed || grading.get(id)?.error || confirm('Rodyti vertinimą neįvertinus atsakymų? Juos galėsi įvertinti vėliau.')) reveal(id); },
+    }, a.revealed ? 'Grįžti į vertinimą' : 'Praleisti ir rodyti vertinimą'),
+  ];
+}
+
+/** Klausimų dalis vertinimo puslapyje: naujausias įvertintas bandymas, senesni – suskleisti. */
+function questionsSection(a) {
+  const id = a.id, list = qaList(a);
+  const start = (redo, review = false) => { flow = { id, redo, review, draft: '' }; store.updateAttempt(id, { revealed: true }); go(`#/a/${id}/klausimai`); };
+  const feedbackBody = (x) => [
+    h('p', { class: 'quote' }, x.answer || '(neatsakyta)'),
+    x.feedback.comment && h('p', null, asText(x.feedback.comment)),
+    x.feedback.tip && h('p', null, h('strong', null, 'Patarimas: '), asText(x.feedback.tip)),
+    x.feedback.language?.issues?.length > 0 && issueList(x.feedback.language.issues)];
+  const badgeOf = (x) => {
+    const st = ANSWER_STATUS[x.feedback.status] || ANSWER_STATUS.silpnai;
+    return h('span', { class: `badge ${st.cls}` }, st.label);
+  };
+
+  let n = 0;
+  const cards = list.map((e, i) => {
+    if (e.redoOf != null || !qGiven(e)) return null;
+    n += 1;
+    const tries = [e, ...list.filter((x) => x.redoOf === i)];
+    const graded = tries.filter((x) => x.feedback), latest = graded[graded.length - 1];
+    const waiting = tries.some((x) => !x.feedback);
+    return h('section', { class: 'card stack tight question', id: `q-${i}` },
+      h('div', { class: 'row between' }, h('h3', null, h('span', { class: 'num' }, String(n)), 'Klausimas'),
+        latest ? badgeOf(latest) : h('span', { class: 'badge st-none' }, 'neįvertinta')),
+      h('p', { class: 'q-text' }, e.question),
+      latest ? feedbackBody(latest) : e.answer && h('p', { class: 'quote' }, e.answer),
+      graded.length > 1 && h('details', { class: 'source' }, h('summary', null, `Ankstesni atsakymai (${graded.length - 1})`),
+        graded.slice(0, -1).reverse().map((x) => h('div', { class: 'stack tight' }, h('p', null, badgeOf(x)), feedbackBody(x)))),
+      waiting && latest && h('p', { class: 'muted small' }, 'Naujas atsakymas dar neįvertintas.'),
+      latest && !waiting && latest.feedback.status !== 'gerai'
+        && h('button', { class: 'btn block', type: 'button', onclick: () => start(i) }, 'Atsakyti dar kartą'));
+  });
+
+  const blanks = list.filter((e) => e.redoOf == null && !qGiven(e)).length;
+  const ungraded = list.some((e) => qGiven(e) && !e.feedback);
+  const foot = h('div', { class: 'stack' });
+  const paint = () => {
+    const m = moreJobs.get(id);
+    foot.replaceChildren(...[
+      ungraded && h('button', { class: 'btn primary block', type: 'button', onclick: () => start(null, true) }, 'Vertinti atsakymus'),
+      blanks > 0 && h('button', { class: 'btn block', type: 'button', onclick: () => start(null) }, `Atsakyti į likusius klausimus (${blanks})`),
+      !blanks && !ungraded && ai && h('button', { class: 'btn block', type: 'button', disabled: Boolean(m?.busy), onclick: () => askMore(id) },
+        list.length ? 'Dar 3 klausimai' : 'Užduoti 3 klausimus'),
+      m?.busy && spinner('Mokytoja galvoja klausimus…'),
+      m?.error && alertBox(m.error)].filter(Boolean));
+  };
+  paint();
+  mounted = `e:${id}`;
+  onJob = paint;
+  cleanup = () => { onJob = null; mounted = ''; };
+  return [h('h2', { id: 'klausimai' }, 'Mokytojos klausimai'), cards, foot];
 }
 
 function viewEvaluation(attemptId) {
   const a = store.getAttempt(attemptId);
   if (!a) return notFound();
+  return isRevealed(a) ? viewEvaluationPage(a) : viewQuestions(attemptId);
+}
+
+function viewEvaluationPage(a) {
   const text = store.getText(a.textId);
   const ev = a.evaluation || {};
   const issues = Array.isArray(ev.language?.issues) ? ev.language.issues : [];
@@ -944,18 +1227,6 @@ function viewEvaluation(attemptId) {
   const types = Array.isArray(ev.ownArguments?.types) ? ev.ownArguments.types : [];
   const { targetMinSec: min, targetMaxSec: max } = store.settings();
   const zone = a.durationSec < min ? 'per trumpai' : a.durationSec <= max ? 'tinkama trukmė' : 'per ilgai';
-
-  // Pirmiausia – tik klausimai; vertinimas rodomas atsakius į visus.
-  if (questionsPending(a)) {
-    return [
-      header('Klausimai', `#/istorija/${a.textId}`, `${text?.title || 'Ištrintas tekstas'} · ${fmtDate(a.createdAt)}`),
-      questionsSection(a, text, true),
-      h('button', {
-        class: 'btn block danger-text', type: 'button',
-        onclick: () => { if (confirm('Praleisti likusius klausimus ir iškart rodyti vertinimą?')) { store.updateAttempt(a.id, { revealed: true }); render(); } },
-      }, 'Praleisti klausimus ir rodyti vertinimą'),
-    ];
-  }
 
   return [
     header('Vertinimas', `#/istorija/${a.textId}`, `${text?.title || 'Ištrintas tekstas'} · ${fmtDate(a.createdAt)}`),
@@ -989,7 +1260,7 @@ function viewEvaluation(attemptId) {
         ? h('p', { class: 'muted' }, 'Kalbos klaidų nepastebėta.')
         : issueList(issues)),
 
-    questionsSection(a, text),
+    questionsSection(a),
 
     h('details', { class: 'card source' }, h('summary', null, 'Stenograma'), h('div', { class: 'source-text' }, a.transcript)),
 
@@ -1021,7 +1292,7 @@ function viewHistory(textId) {
           h('div', { class: 'row between' },
             h('strong', null, fmtDate(a.createdAt)), h('span', { class: 'muted' }, fmt(a.durationSec))),
           !text && h('span', { class: 'muted small' }, store.getText(a.textId)?.title || 'Ištrintas tekstas'),
-          questionsPending(a) ? h('span', { class: 'muted small' }, 'Laukia atsakymų į klausimus – vertinimas dar paslėptas') : h('div', { class: 'row between' },
+          !isRevealed(a) ? h('span', { class: 'muted small' }, 'Laukia atsakymų į klausimus – vertinimas dar paslėptas') : h('div', { class: 'row between' },
             h('span', { class: 'dots', role: 'img', 'aria-label': orderedSteps(ev).map((st) => `${stepTitle(st.id)}: ${STATUS[st.status]?.label || 'nežinoma'}`).join('; ') },
               orderedSteps(ev).map((st) => h('span', { class: `dot st-${STATUS[st.status] ? st.status : 'none'}`, 'aria-hidden': 'true' }, STATUS[st.status]?.mark || '?'))),
             h('span', { class: 'muted small' }, issuesLabel(count)))));
