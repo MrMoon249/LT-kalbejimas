@@ -5,11 +5,15 @@ kalbėjimo įskaitai: pristatyti duotą tekstą žodžiu pagal mokytojos 6 punkt
 
 Kaip tai veikia:
 
-1. **Tekstai** – nufotografuok tekstą (AI jį perskaitys) arba įklijuok ranka.
-2. **Pasiruošimas** – 6 plano punktai su užuominomis, sakinių pradžiomis ir savo užrašais.
-3. **Kalbėjimas** – laikmatis su tiksline trukme (numatyta 2–3 min.), garso įrašas ir automatinė stenograma.
-4. **Vertinimas** – kas pagal planą pasakyta, ko trūksta, kalbos klaidos ir svarbiausias patarimas.
-5. **Istorija** – ankstesni bandymai ir jų vertinimai.
+1. **Tekstai** – nufotografuok tekstą (AI jį perskaitys), įklijuok ranka arba leisk AI sugeneruoti treniruočių tekstą.
+2. **Pasiruošimas** – tekstas su markeriu, pasiruošimo laikmatis (numatyta 25 min.) ir 6 plano punktai, atidaromi mygtuku.
+3. **Kalbėjimas** – laikmatis su tiksline trukme (numatyta 2–3 min.), garso įrašas (ar įkeltas diktofono failas) ir stenograma.
+4. **Mokytojos klausimai** – trys klausimai vienas po kito, atsakant balsu ar raštu; vertinimas rodomas tik po jų.
+   Vėliau galima atsakyti dar kartą arba gauti dar 3 klausimus.
+5. **Vertinimas** – kas pagal planą pasakyta, ko trūksta, kalbos klaidos ir svarbiausias patarimas, primenamas prieš kitą bandymą.
+6. **Istorija** – ankstesni bandymai ir jų vertinimai.
+
+**Bandomoji įskaita** – visa eiga su nematytu tekstu, laikmačiu, be plano kortelių ir su viena kalba.
 
 ## Paleidimas savo kompiuteryje
 
@@ -22,9 +26,16 @@ python3 -m http.server 8000
 Tada naršyklėje atidaryk <http://localhost:8000>. Tiesiog atidaryti `index.html` iš disko (`file://`) neužteks –
 ES moduliai ir mikrofonas veikia tik per `http://localhost` arba `https://`.
 
+## Testai
+
+```sh
+node --test tests/ai.test.mjs   # AI užklausos ir atsakymų apdorojimas
+node tests/flow.mjs             # visa eiga naršyklėje (reikia „Playwright“)
+```
+
 ## GitHub Pages
 
-Visi keliai santykiniai, todėl užtenka saugyklos nustatymuose įjungti „Pages“ (šaltinis – pagrindinė šaka,
+Visi keliai santykiniai, todėl užtenka saugyklos nustatymuose įjungti „Pages“ (šaltinis – šaka, kurioje yra kodas,
 šakninis aplankas). Programėlė veiks adresu `https://<vartotojas>.github.io/<saugykla>/`.
 
 ## API raktas ir duomenys

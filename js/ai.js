@@ -372,6 +372,7 @@ Kaip vertinti:
 - evidence – trumpa pažodinė citata iš stenogramos (iki ~15 žodžių), rodanti, kur mokinys tą žingsnį atliko; jei žingsnio nėra – tuščia eilutė. Nieko neišgalvok: cituok tik tai, kas tikrai yra stenogramoje.
 - advice – vienas trumpas konkretus sakinys, ką padaryti kitą kartą (jei žingsnis „yra“ – kaip jį dar sustiprinti arba tuščia eilutė).
 - Žingsnis „autoriaus_poziuris“: „yra“ tik tada, kai mokinys įvardijo problemą, autoriaus požiūrį IR iš tikrųjų pacitavo autoriaus žodžius (pažodžiui ar beveik pažodžiui, atpažįstamai iš šaltinio teksto, paprastai su įvadu „pasak autoriaus“, „autorius rašo“, „cituoju“). Vien atpasakojimas savais žodžiais nėra citata – tada daugiausia „silpna“. Lauką quoted nustatyk true tik jei tokia citata tikrai yra.
+- Išimtis – interviu: vertink pašnekovo požiūrį ir argumentus; pašnekovo citata tinka (quoted = true), jei mokinys pasako, kieno tai žodžiai.
 - Žingsnis „savo_poziuris“: reikia PATIES mokinio argumentų – asmeninės patirties, kultūrinio, literatūrinio, socialinio ar politinio pavyzdžio. Autoriaus minčių atpasakojimas ar plikas „sutinku su autoriumi“ nėra savas argumentas – tada „silpna“ arba „truksta“. Į ownArguments.types įrašyk tik tuos argumentų tipus, kuriuos mokinys tikrai panaudojo (gali būti tuščias sąrašas); ownArguments.comment – vienas sakinys apie argumentų kokybę.
 - Jei mokinys klaidingai perteikia šaltinio tekstą (ne tas žanras, ne ta tema, autoriui priskiria tai, ko jis nesakė) – tai pažymėk atitinkamo žingsnio patarime.
 
@@ -607,6 +608,7 @@ Parašyk publicistinio stiliaus teksto ištrauką, panašią į vadovėliuose pa
 - Aiški tema ir viena aiški problema, dėl kurios galima sutikti arba ginčytis.
 - Autoriaus požiūris pagrįstas 2–3 argumentais ir pavyzdžiais; bent 2 ryškūs, cituoti tinkami sakiniai.
 - Žanro požymiai turi būti atpažįstami (interviu – klausimai ir atsakymai, dienoraštis – datos ir pirmas asmuo ir pan.).
+- Jei žanras – interviu: author – kalbinęs žurnalistas; „text“ pradėk įžanga, kurioje pristatytas pašnekovas; požiūrį ir argumentus išsako pašnekovas.
 - Tinka 15–16 metų skaitytojui; be moralizavimo ir be klišių.
 - Autorius išgalvotas: sugalvok tikėtiną lietuvišką vardą ir pavardę bei profesiją (pvz., psichologė, žurnalistas). NENAUDOK tikrų žinomų žmonių vardų kaip autorių ir neprikurk jiems citatų.
 - „text“ lauke – tik pats tekstas (be pavadinimo ir autoriaus), pastraipos atskirtos tuščia eilute.`;
@@ -622,11 +624,12 @@ const GEN_SCHEMA = {
   additionalProperties: false,
 };
 
-// input: { topic, genre? } -> { title, author, text, generated: true }
+// input: { topic, genre?, avoid?: pavadinimai } -> { title, author, text, generated: true }
 export async function generateText(input, opts) {
   const topic = str(input && input.topic) || 'Žmogus ir jo vertybės';
   const genre = GENRES.includes(input && input.genre) ? input.genre : GENRES[0];
-  const content = [{ type: 'text', text: `Tema: ${safe(topic).slice(0, 200)}\nŽanras: ${genre}` }];
+  const avoid = (Array.isArray(input && input.avoid) ? input.avoid : []).map((t) => safe(t).trim()).filter(Boolean).slice(0, 12);
+  const content = [{ type: 'text', text: `Tema: ${safe(topic).slice(0, 200)}\nŽanras: ${genre}${avoid.length ? `\nMokinys jau skaitė šiuos tekstus – parašyk apie kitą problemą: ${avoid.map((t) => `„${t}“`).join(', ')}` : ''}` }];
   const out = await callClaude({ system: GEN_SYSTEM, content, schema: GEN_SCHEMA, effort: 'medium' }, opts);
   const text = out && typeof out.text === 'string' ? out.text.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim() : '';
   if (!text) throw new AiError('parse', 'Nepavyko sugeneruoti teksto. Pabandyk dar kartą.');

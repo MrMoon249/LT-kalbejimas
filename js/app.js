@@ -86,6 +86,7 @@ const aiErrorText = (e) => {
 const routes = [
   [/^$/, viewTexts, 'tekstai'],
   [/^naujas$/, () => viewTextForm(null), 'tekstai'],
+  [/^bandomoji$/, viewMock, 'tekstai'],
   [/^t\/([^/]+)$/, viewPrep, 'tekstai'],
   [/^t\/([^/]+)\/redaguoti$/, viewTextForm, 'tekstai'],
   [/^t\/([^/]+)\/kalbeti$/, viewSpeak, 'tekstai'],
@@ -204,11 +205,18 @@ function notFound() {
 
 /* ---------- 1. Tekstai ---------- */
 
+const TOPICS = ['Žmogus ir meilė', 'Draugystė', 'Šeima ir kartų santykiai', 'Technologijos ir jaunimas', 'Gamta ir atsakomybė', 'Laisvė ir pasirinkimas', 'Mokykla ir mokymasis', 'Tapatybė ir savivertė',
+  'Savanorystė', 'Sportas ir sveikata', 'Vartotojiškumas', 'Knygos ir skaitymas', 'Emigracija ir namai', 'Tradicijos ir šiuolaikybė', 'Žiniasklaida ir tiesa', 'Baimė ir drąsa', 'Pinigai ir laimė', 'Muzika ir menas'];
+const AI_AUTHOR = ' (išgalvotas autorius, AI tekstas)';
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+
 function viewTexts() {
   const list = store.texts();
+  const sim = simActive();
   return [
     header('Tekstai', null, 'Kalbėjimo įskaitos treniruoklis'),
     h('a', { class: 'btn primary block', href: '#/naujas' }, '+ Naujas tekstas'),
+    h('a', { class: 'btn block', href: sim ? `#/t/${sim.id}${sim.startAt ? '' : '/kalbeti'}` : '#/bandomoji' }, sim ? 'Tęsti bandomąją įskaitą' : 'Bandomoji įskaita'),
     list.length === 0
       ? h('div', { class: 'empty' },
         h('p', null, 'Dar nėra nė vieno teksto.'),
@@ -227,6 +235,43 @@ function viewTexts() {
           }, '✕'));
       })),
   ];
+}
+
+/** Bandomoji įskaita: nematytas tekstas; laikas pradedamas tik mokiniui paspaudus. */
+function viewMock() {
+  const box = h('section', { class: 'card stack' });
+  let ctrl = null, gone = false;
+  cleanup = () => { gone = true; ctrl?.abort(); }; // išėjus tekstas nebereikalingas
+  const intro = (error) => box.replaceChildren(...[
+    h('p', null, `Kaip tikroje įskaitoje: nematytas tekstas, ${fmt(store.settings().prepSec)} pasiruošti, viena kalba ir mokytojos klausimai. Plano kortelių nebus. Iš viso užtruks apie 35–40 min.`),
+    error && alertBox(error),
+    h('button', { class: 'btn primary big block', type: 'button', onclick: make }, error ? 'Bandyti dar kartą' : 'Paruošti tekstą')].filter(Boolean));
+  async function make() {
+    const opts = aiOptions(intro);
+    if (!opts) return;
+    ctrl = new AbortController();
+    const mine = ctrl;
+    box.replaceChildren(spinner('Ruošiu įskaitos tekstą… Tai gali užtrukti iki minutės.'),
+      h('button', { class: 'btn block', type: 'button', onclick: () => { ctrl = null; mine.abort(); intro(); } }, 'Atšaukti'));
+    try {
+      const res = await ai.generateText({ topic: pick(TOPICS), genre: pick(ai.GENRES), avoid: store.texts().map((t) => t.title) }, { ...opts, signal: mine.signal });
+      if (gone || ctrl !== mine) return;
+      box.replaceChildren(h('h2', null, 'Tekstas paruoštas'),
+        h('p', null, 'Laikas prasidės, kai paspausi mygtuką.'),
+        h('button', {
+          class: 'btn primary big block', type: 'button',
+          onclick: () => {
+            const t = store.addText({ title: res.title, author: `${res.author}${AI_AUTHOR}`.trim(), text: res.text });
+            setPrep({ id: t.id, startAt: Date.now(), sim: true });
+            location.replace(`#/t/${t.id}`);
+          },
+        }, 'Pradėti pasiruošimą'));
+    } catch (e) {
+      if (!gone && ctrl === mine) intro(aiErrorText(e));
+    }
+  }
+  intro();
+  return [header('Bandomoji įskaita', '#/'), box];
 }
 
 /** Sumažina nuotrauką iki maxSide ilgosios kraštinės ir grąžina JPEG base64. */
@@ -282,7 +327,6 @@ function viewTextForm(id) {
     }
   });
 
-  const TOPICS = ['Žmogus ir meilė', 'Draugystė', 'Šeima ir kartų santykiai', 'Technologijos ir jaunimas', 'Gamta ir atsakomybė', 'Laisvė ir pasirinkimas', 'Mokykla ir mokymasis', 'Tapatybė ir savivertė'];
   const topic = h('input', { id: 'g-topic', type: 'text', autocomplete: 'off', placeholder: 'pvz., Žmogus ir meilė' });
   topic.setAttribute('list', 'g-topics'); // „list“ savybė tik skaitoma
   const genre = h('select', { id: 'g-genre' }, (ai?.GENRES || ['straipsnis']).map((g) => h('option', { value: g }, g)));
@@ -297,7 +341,7 @@ function viewTextForm(id) {
       try {
         const res = await ai.generateText({ topic: topic.value, genre: genre.value }, opts);
         title.value = res.title;
-        author.value = `${res.author} (išgalvotas autorius, AI tekstas)`.trim();
+        author.value = `${res.author}${AI_AUTHOR}`.trim();
         text.value = res.text;
         status.replaceChildren(alertBox('Tekstas sugeneruotas. Autorius išgalvotas – tai tik treniruotei.', 'ok'));
       } catch (e) {
@@ -366,10 +410,16 @@ function normMarks(marks, len) {
 const PREP_KEY = 'kalbejimas-pasiruosimas';
 const prepLoad = () => { try { return JSON.parse(sessionStorage.getItem(PREP_KEY)) || null; } catch { return null; } };
 const prepSave = (v) => { try { v ? sessionStorage.setItem(PREP_KEY, JSON.stringify(v)) : sessionStorage.removeItem(PREP_KEY); } catch { /* privatus langas */ } };
-let prepMem = prepLoad(); // {id, startAt}
+let prepMem = prepLoad(); // {id, startAt, sim?}; bandomojoje įskaitoje pradėjus kalbėti lieka {id, sim}
 const setPrep = (v) => { prepMem = v; prepSave(v); };
 /** Pradėjus kalbėti (ar įkėlus įrašą) šio teksto pasiruošimo laikas baigtas. */
-const clearPrep = (id) => { if (prepMem?.id === id) setPrep(null); };
+const clearPrep = (id) => { if (prepMem?.id === id) setPrep(prepMem.sim ? { id, sim: true } : null); };
+/** Vykstanti bandomoji įskaita arba null. */
+const simActive = () => (prepMem?.sim && store.getText(prepMem.id) ? prepMem : null);
+const simQuit = () => h('button', {
+  class: 'btn block danger-text', type: 'button',
+  onclick: () => { if (confirm('Nutraukti bandomąją įskaitą? Tekstas liks sąraše.')) { setPrep(null); render(); } },
+}, 'Nutraukti bandomąją įskaitą');
 
 /** Grąžina { el, stop }: mygtuką „Pradėti pasiruošimą“ arba prisegtą juostą su likusiu laiku. */
 function prepBar(id) {
@@ -379,20 +429,23 @@ function prepBar(id) {
       stop: () => {},
       el: h('button', {
         class: 'btn block', type: 'button',
-        onclick: () => { prepMem = { id, startAt: Date.now() }; prepSave(prepMem); render(); },
+        onclick: () => {
+          if (simActive() && !confirm('Dabar vyksta bandomoji įskaita. Nutraukti ją?')) return;
+          setPrep({ id, startAt: Date.now() }); render();
+        },
       }, `Pradėti pasiruošimą (${fmt(total)})`),
     };
   }
-  const startAt = prepMem.startAt;
+  const { startAt, sim } = prepMem;
   const warnAt = Math.min(300, total * 0.2);
   const timeEl = h('strong', { class: 'prepbar-time', role: 'timer' });
   const label = h('span', { class: 'small' }, 'Pasiruošimas');
   const el = h('div', { class: 'prepbar' },
     h('div', { class: 'grow' }, label, timeEl),
     h('a', { class: 'btn small-btn primary', href: `#/t/${id}/kalbeti` }, 'Kalbėti'),
-    h('button', {
+    !sim && h('button', {
       class: 'btn small-btn', type: 'button', 'aria-label': 'Pradėti pasiruošimo laiką iš naujo',
-      onclick: () => { if (confirm('Pradėti pasiruošimo laiką iš naujo?')) { prepMem = null; prepSave(null); render(); } },
+      onclick: () => { if (confirm('Pradėti pasiruošimo laiką iš naujo?')) { setPrep(null); render(); } },
     }, 'Iš naujo'));
   const awake = keepAwake();
   let wasDone = (Date.now() - startAt) / 1000 >= total;
@@ -403,6 +456,7 @@ function prepBar(id) {
     timeEl.textContent = rem <= 0 ? 'Laikas baigėsi' : fmt(Math.ceil(rem));
     label.textContent = rem <= 0 ? 'Pasiruošimas baigtas – metas kalbėti' : 'Liko pasiruošti';
     if (state === 'done' && !wasDone) { wasDone = true; try { navigator.vibrate?.([300, 150, 300]); } catch { /* nepalaikoma */ } }
+    if (state === 'done' && sim) location.replace(`#/t/${id}/kalbeti`); // laikas baigėsi – kaip per įskaitą, einame kalbėti
   };
   tick();
   const iv = setInterval(tick, 500);
@@ -426,6 +480,11 @@ function goalCard(textId) {
 function viewPrep(id) {
   const text = store.getText(id);
   if (!text) return notFound();
+  const sim = simActive()?.id === id;
+  if (sim && !prepMem.startAt) { // po „Pradėti“ prie teksto nebegrįžtama
+    return [header(text.title, '#/'), h('p', null, 'Pasiruošimo laikas baigtas.'),
+      h('a', { class: 'btn primary block', href: `#/t/${id}/kalbeti` }, 'Kalbėti'), simQuit()];
+  }
   const n = store.attempts(id).length;
   const saved = h('span', { class: 'muted small', 'aria-live': 'polite' });
   let timer;
@@ -439,7 +498,7 @@ function viewPrep(id) {
   cleanup = () => stops.forEach((f) => f());
 
   // Skaitymo režimas: tik tekstas ir markeris. Plano kortelės – tik paspaudus mygtuką.
-  const showPlan = prepMode.id === id && prepMode.plan;
+  const showPlan = !sim && prepMode.id === id && prepMode.plan;
   const marks = normMarks(text.marks, text.text.length);
   const setMarks = (m) => { store.updateText(id, { marks: normMarks(m, text.text.length) }); render(); };
 
@@ -486,15 +545,16 @@ function viewPrep(id) {
       h('p', { class: 'muted small' }, 'Skaityk ir žymėkis svarbiausias vietas: pažymėk tekstą pirštu ir spausk „Pažymėti markeriu“. Bakstelėjus pažymėtą vietą, žymėjimas nuimamas.'),
       h('section', { class: 'card' }, reader),
       h('div', { class: 'row between' },
-        h('a', { class: 'small', href: `#/t/${id}/redaguoti` }, 'Redaguoti tekstą'),
+        !sim && h('a', { class: 'small', href: `#/t/${id}/redaguoti` }, 'Redaguoti tekstą'),
         marks.length > 0 && h('button', {
           class: 'btn small-btn danger-text', type: 'button',
           onclick: () => { if (confirm('Nuimti visus žymėjimus?')) setMarks([]); },
         }, 'Nuimti visus žymėjimus')),
       h('div', { class: 'actionbar' },
         markBtn,
-        h('button', { class: 'btn', type: 'button', onclick: () => { prepMode = { id, plan: true }; render(); window.scrollTo(0, 0); } }, 'Planas'),
+        !sim && h('button', { class: 'btn', type: 'button', onclick: () => { prepMode = { id, plan: true }; render(); window.scrollTo(0, 0); } }, 'Planas'),
         !(prepMem && prepMem.id === id) && h('a', { class: 'btn', href: `#/t/${id}/kalbeti` }, 'Kalbėti')), // einant laikmačiui „Kalbėti“ yra juostoje
+      sim && simQuit(),
     ];
   }
 
@@ -699,6 +759,7 @@ function viewSpeak(id) {
   if (!text) return notFound();
   if (!sess || sess.textId !== id) newSession(id);
   const s = sess;
+  const sim = simActive()?.id === id;
   const { targetMinSec: min, targetMaxSec: max } = store.settings();
   const scale = max * 1.25;
   const pct = (v) => `${Math.min(100, (v / scale) * 100)}%`;
@@ -735,25 +796,25 @@ function viewSpeak(id) {
       planToggle.textContent = s.showPlan ? 'Slėpti plano punktus' : 'Rodyti plano punktus';
     },
   }, s.showPlan ? 'Slėpti plano punktus' : 'Rodyti plano punktus');
-  const plan = h('section', { class: 'stack' }, planToggle, planList);
+  const plan = !sim && h('section', { class: 'stack' }, planToggle, planList);
 
-  const out = [header('Kalbėjimas', `#/t/${id}`, text.title), timerCard];
+  const out = [header(sim ? 'Bandomoji įskaita' : 'Kalbėjimas', sim ? '#/' : `#/t/${id}`, text.title), timerCard];
 
   if (s.phase === 'idle' || s.phase === 'starting') {
     out.push(
-      goalCard(id),
+      !sim && goalCard(id),
       h('button', { class: 'btn primary big block', type: 'button', disabled: s.phase === 'starting', onclick: startSpeaking },
         s.phase === 'starting' ? 'Jungiamas mikrofonas…' : 'Pradėti'),
       h('p', { class: 'muted small center' }, 'Paspaudus „Pradėti“, naršyklė paprašys leidimo naudoti mikrofoną. Kalbėk taip, lyg atsakinėtum mokytojai.'),
       s.error && alertBox(s.error),
-      (() => {
+      !sim && (() => {
         const file = h('input', { type: 'file', accept: 'audio/*,.m4a,.mp3,.wav,.ogg,.aac,.amr,.3gp', class: 'visually-hidden', id: 'f-audio' });
         file.addEventListener('change', () => { const f = file.files[0]; file.value = ''; if (f) useAudioFile(f); });
         return h('section', { class: 'stack' }, file,
           h('label', { class: 'btn block', for: 'f-audio' }, 'Įkelti diktofono įrašą'),
           h('p', { class: 'muted small center' }, 'Jau įrašei kalbą diktofonu? Įkelk failą – jis bus paverstas tekstu ir įvertintas.'));
       })(),
-      plan);
+      plan, sim && s.phase === 'idle' && simQuit());
     if (s.phase === 'starting') cleanup = () => { if (s.phase === 'starting') { micStarting?.stop(); s.phase = 'idle'; } };
   } else if (s.phase === 'running') {
     const liveFinal = h('span', null, s.transcript);
@@ -768,7 +829,7 @@ function viewSpeak(id) {
         onclick: () => stopSpeaking().then(() => { render(); if (sess === s && s.audioBlob && canTranscribe()) transcribeSession(true); }),
       }, 'Baigti'),
       notices, plan,
-      live.recognizer && [h('h2', null, 'Stenograma (gyvai)'), liveBox]);
+      !sim && live.recognizer && [h('h2', null, 'Stenograma (gyvai)'), liveBox]);
     cleanup = () => { stopSpeaking(); }; // išėjus iš rodinio – sustabdome, bet bandymo nepametame
   } else {
     const ta = h('textarea', {
@@ -801,8 +862,9 @@ function viewSpeak(id) {
           sourceText: sourceOf(text), asked: askedQuestions(id),
           transcript: s.transcript.trim(), durationSec, targetMinSec: min, targetMaxSec: max, notes: text.notes || {},
         }, opts);
-        const a = store.addAttempt({ textId: id, durationSec, transcript: s.transcript.trim(), evaluation });
+        const a = store.addAttempt({ textId: id, durationSec, transcript: s.transcript.trim(), evaluation, mode: sim ? 'sim' : undefined });
         if (!a) throw { code: 'storage', message: 'Vertinimas gautas, bet jo išsaugoti nepavyko – naršyklės atmintis pilna. Ištrink senų bandymų ar tekstų.' };
+        if (sim && prepMem?.id === id) setPrep(null);
         newSession(id);
         go(`#/a/${a.id}`);
       } catch (e) {
@@ -821,7 +883,7 @@ function viewSpeak(id) {
         s.sttDone && h('p', { class: 'muted small' }, 'Tekstas gautas iš įrašo per AI – jis tikslesnis už gyvą stenogramą.'),
         h('p', { class: 'muted small' }, 'Kalbos atpažinimas netobulas: pataisyk, kas išgirsta neteisingai, bet negražink to, ką iš tikrųjų pasakei – vertinama tavo kalba, ne rašinys.'),
         ta, sttBtn),
-      status, evalBtn, againBtn);
+      status, evalBtn, (!sim || !s.audioBlob || s.durationSec < 10) && againBtn, sim && simQuit());
     if (s.transcribing) evalBtn.disabled = ta.disabled = true;
   }
   return out;
@@ -1308,6 +1370,7 @@ function viewHistory(textId) {
           h('div', { class: 'row between' },
             h('strong', null, fmtDate(a.createdAt)), h('span', { class: 'muted' }, fmt(a.durationSec))),
           !text && h('span', { class: 'muted small' }, store.getText(a.textId)?.title || 'Ištrintas tekstas'),
+          a.mode === 'sim' && h('span', { class: 'chip static small' }, 'bandomoji'),
           !isRevealed(a) ? h('span', { class: 'muted small' }, 'Laukia atsakymų į klausimus – vertinimas dar paslėptas') : h('div', { class: 'row between' },
             h('span', { class: 'dots', role: 'img', 'aria-label': orderedSteps(ev).map((st) => `${stepTitle(st.id)}: ${STATUS[st.status]?.label || 'nežinoma'}`).join('; ') },
               orderedSteps(ev).map((st) => h('span', { class: `dot st-${STATUS[st.status] ? st.status : 'none'}`, 'aria-hidden': 'true' }, STATUS[st.status]?.mark || '?'))),

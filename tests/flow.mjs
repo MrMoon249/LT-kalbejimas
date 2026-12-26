@@ -180,6 +180,39 @@ const scenarios = {
     await n.go('#/t/t1/kalbeti'); await n.btn('Pradėti').waitFor(); assert.equal(await n.count('Šįkart svarbiausia'), 0);
     return m;
   },
+  async mock(b) { // visa bandomoji įskaita
+    const m = await open(b, { settings: { prepSec: 1500 } }), { p } = m;
+    m.gen = async () => { throw 1; };
+    await p.getByRole('link', { name: 'Bandomoji įskaita' }).click(); await m.btn('Paruošti tekstą').click(); await m.btn('Bandyti dar kartą').waitFor();
+    const slow = deferred(); m.gen = () => slow.pr;
+    await m.btn('Bandyti dar kartą').click(); await m.btn('Atšaukti').click(); await m.btn('Paruošti tekstą').waitFor();
+    await m.btn('Paruošti tekstą').click(); await m.go('#/'); slow.ok({ title: 'Naujas tekstas AI', author: 'Rasa', text: TEXT }); await p.waitForTimeout(300);
+    assert.equal((await m.data()).texts.length, 1, 'išėjus tekstas atmetamas');
+    await p.getByRole('link', { name: 'Bandomoji įskaita' }).click(); await m.btn('Paruošti tekstą').click(); await m.see('Tekstas paruoštas');
+    assert.ok(m.chats.at(-1).user.includes('„Meilės spalvos“')); assert.equal((await m.data()).texts.length, 1);
+    await m.btn('Pradėti pasiruošimą').click(); await p.locator('.prepbar').waitFor(); await m.shot('5-bandomoji');
+    assert.equal(await m.btn('Planas').count(), 0); assert.equal(await m.count('Redaguoti'), 0); assert.equal(await p.getByRole('button', { name: /iš naujo/ }).count(), 0);
+    await m.go('#/t/t1'); m.dismiss = true; await p.getByRole('button', { name: /Pradėti pasiruošimą/ }).click(); assert.match(m.dialog, /bandomoji/); m.dismiss = false;
+    // laikas baigiasi, kol atidarytas kitas ekranas
+    await m.go('#/'); await p.evaluate(() => { const k = 'kalbejimas-pasiruosimas', v = JSON.parse(sessionStorage.getItem(k)); v.startAt = Date.now() - 1498000; sessionStorage.setItem(k, JSON.stringify(v)); });
+    await p.reload(); await p.getByRole('link', { name: 'Tęsti bandomąją įskaitą' }).click(); await p.locator('.prepbar').waitFor();
+    await p.locator('.timer').waitFor({ timeout: 6000 }); await m.shot('6-bandomoji-kalba');
+    assert.equal(await m.count('Įkelti diktofono'), 0); assert.equal(await m.count('plano punktus'), 0);
+    await p.goBack(); await p.waitForTimeout(300); await p.getByRole('link', { name: 'Tęsti bandomąją įskaitą' }).waitFor(); // „Atgal“ neįstringa
+    await p.getByRole('link', { name: 'Tęsti bandomąją įskaitą' }).click(); await p.locator('.timer').waitFor();
+    await m.btn('Pradėti').click(); await m.btn('Baigti').waitFor(); assert.equal(await m.count('Stenograma (gyvai)'), 0);
+    await p.reload(); await m.see('Bandomoji įskaita'); await m.go('#/'); await p.getByRole('link', { name: 'Tęsti bandomąją įskaitą' }).click(); await p.locator('.timer').waitFor();
+    m.stt = async () => 'Tai straipsnis apie meilę ir jis man labai patiko nes tema aktuali.';
+    await m.btn('Pradėti').click(); await m.btn('Baigti').waitFor(); await p.waitForTimeout(10500); await m.btn('Baigti').click();
+    await p.waitForFunction(() => document.querySelector('#transcript')?.value.includes('patiko')); assert.equal(await m.btn('Kalbėti iš naujo').count(), 0);
+    await m.btn('Vertinti').click(); await m.see('Klausimas 1 iš 3');
+    assert.equal((await m.data()).attempts[0].mode, 'sim');
+    await m.go('#/istorija'); await p.getByText('bandomoji', { exact: true }).waitFor(); await m.go('#/'); await p.getByRole('link', { name: 'Bandomoji įskaita', exact: true }).waitFor();
+    // nutraukimas grąžina įprastą režimą
+    await p.getByRole('link', { name: 'Bandomoji įskaita' }).click(); m.gen = async () => ({ title: 'Antras', author: 'B', text: TEXT }); await m.btn('Paruošti tekstą').click(); await m.btn('Pradėti pasiruošimą').click();
+    await m.btn('Nutraukti bandomąją įskaitą').click(); await m.btn('Planas').waitFor();
+    return m;
+  },
 };
 
 const b = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });

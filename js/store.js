@@ -4,7 +4,7 @@ const VERSION = 1;
 const defaults = () => ({
   version: VERSION,
   texts: [], // {id,title,author,text,createdAt,notes:{stepId:string}}
-  attempts: [], // {id,textId,createdAt,durationSec,transcript,evaluation,revealed?,qa?:[{question,given,spoken,answer,feedback,round?,redoOf?}]}
+  attempts: [], // {id,textId,createdAt,durationSec,transcript,evaluation,mode?:'sim',revealed?,qa?:[{question,given,spoken,answer,feedback,round?,redoOf?}]}
   settings: { apiKey: '', model: '', targetMinSec: 120, targetMaxSec: 180, prepSec: 1500 },
 });
 
@@ -69,8 +69,8 @@ export function deleteText(id) {
 export const attempts = (textId) => (textId ? state.attempts.filter((a) => a.textId === textId) : state.attempts);
 export const getAttempt = (id) => state.attempts.find((a) => a.id === id);
 
-export function addAttempt({ textId, durationSec, transcript, evaluation }) {
-  const a = { id: uid(), textId, createdAt: Date.now(), durationSec, transcript, evaluation };
+export function addAttempt({ textId, durationSec, transcript, evaluation, mode }) {
+  const a = { id: uid(), textId, createdAt: Date.now(), durationSec, transcript, evaluation, ...(mode ? { mode } : {}) };
   state.attempts.unshift(a);
   return save() ? a : null;
 }
