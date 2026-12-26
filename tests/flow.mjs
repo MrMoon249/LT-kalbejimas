@@ -168,6 +168,18 @@ const scenarios = {
     await m.go('#/a/part'); await m.p.waitForTimeout(750); await m.btn('Praleisti klausimus').click(); await m.see('Svarbiausia pataisyti');
     return m;
   },
+  async goal(b) {
+    const texts = [1, 2].map((n) => ({ id: `t${n}`, title: `Tekstas ${n}`, author: 'A', text: TEXT, createdAt: n, notes: {} }));
+    const all = evaluation({ quoted: true, steps: IDS.map((id) => ({ id, status: 'yra', evidence: '', advice: '' })) });
+    const empty = evaluation({ steps: IDS.map((id) => ({ id, status: 'truksta', evidence: '', advice: '' })), questions: [] });
+    const m = await open(b, { texts, attempts: [attempt({ id: 'hidden', evaluation: evaluation({ topFix: 'SLAPTA' }) }), attempt({ id: 'empty', evaluation: empty }), attempt({ revealed: true })] });
+    await m.go('#/t/t1/kalbeti'); await m.see('Pacituok autorę.'); assert.equal(await m.count('SLAPTA'), 0); await m.shot('4-tikslas');
+    await m.go('#/t/t1'); await m.btn('Planas').click(); await m.see('Pacituok autorę.');
+    await m.go('#/t/t2/kalbeti'); await m.see('Praeitą kartą trūko: Citata iš teksto; Autoriaus požiūris ir problema.');
+    const n = await open(b, { attempts: [attempt({ revealed: true, evaluation: all })] });
+    await n.go('#/t/t1/kalbeti'); await n.btn('Pradėti').waitFor(); assert.equal(await n.count('Šįkart svarbiausia'), 0);
+    return m;
+  },
 };
 
 const b = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });

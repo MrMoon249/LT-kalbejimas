@@ -409,6 +409,20 @@ function prepBar(id) {
   return { el, stop: () => { clearInterval(iv); awake(); } };
 }
 
+/** „Šįkart svarbiausia“ iš naujausio atskleisto bandymo: to paties teksto – jo patarimas, kito – iki dviejų silpnų vietų. */
+function goalCard(textId) {
+  const prev = store.attempts().find((a) => isRevealed(a) && (a.evaluation?.steps || []).some((st) => st.status && st.status !== 'truksta'));
+  if (!prev) return null;
+  const ev = prev.evaluation;
+  const steps = orderedSteps(ev);
+  const weak = [...steps.filter((st) => st.status === 'truksta'), ...steps.filter((st) => st.status === 'silpna')].map((st) => stepTitle(st.id));
+  if (!ev.quoted) weak.unshift('Citata iš teksto');
+  if (!weak.length) return null;
+  const same = prev.textId === textId && ev.topFix;
+  return h('section', { class: 'card topfix' }, h('h2', null, 'Šįkart svarbiausia'),
+    h('p', null, same ? asText(ev.topFix) : `Praeitą kartą trūko: ${weak.slice(0, 2).join('; ')}.`));
+}
+
 function viewPrep(id) {
   const text = store.getText(id);
   if (!text) return notFound();
@@ -489,6 +503,7 @@ function viewPrep(id) {
     header(text.title, '#/', text.author),
     bar.el,
     h('button', { class: 'btn block', type: 'button', onclick: () => { prepMode = { id, plan: false }; render(); window.scrollTo(0, 0); } }, '‹ Grįžti į tekstą'),
+    goalCard(id),
     picked.length > 0 && h('details', { class: 'card source', open: true },
       h('summary', null, `Tavo pažymėtos vietos (${picked.length})`),
       h('ul', { class: 'picked' }, picked.map((t) => h('li', null, h('mark', null, t))))),
@@ -726,6 +741,7 @@ function viewSpeak(id) {
 
   if (s.phase === 'idle' || s.phase === 'starting') {
     out.push(
+      goalCard(id),
       h('button', { class: 'btn primary big block', type: 'button', disabled: s.phase === 'starting', onclick: startSpeaking },
         s.phase === 'starting' ? 'Jungiamas mikrofonas…' : 'Pradėti'),
       h('p', { class: 'muted small center' }, 'Paspaudus „Pradėti“, naršyklė paprašys leidimo naudoti mikrofoną. Kalbėk taip, lyg atsakinėtum mokytojai.'),
